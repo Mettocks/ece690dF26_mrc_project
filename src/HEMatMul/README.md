@@ -119,7 +119,7 @@ Y =
             & & & \\
             & & & \\
             & & &
-     \end{array} \right\]
+     \end{array} \right]
 $$
 
 ### Utilizing HE constructs
@@ -156,7 +156,7 @@ $$
 
 Where $\circ$ represents the Hadamard Operator, which is an elementwise multiplication between two vectors of the same size.
 
-This useful in the context of the BFV scheme as the Polynomial multiplications of ciphertext-plaintext multiplications (and ciphertext-ciphertext multiplications, although not of concern here) are overlying a elementwise multiplication. Given that $\mathcal{E}(\dot)$ is the HE encryption* function, given some vector $\vec{v}$
+This useful in the context of the BFV scheme as the Polynomial multiplications of ciphertext-plaintext multiplications (and ciphertext-ciphertext multiplications, although not of concern here) are overlying a elementwise multiplication. Given that $\mathcal{E}(\cdot)$ is the HE encryption* function, given some vector $\vec{v}$
 
 $$
 \mathcal{E}(\vec{v}) = C_{\vec{v}}(x)  
