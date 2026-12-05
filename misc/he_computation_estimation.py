@@ -22,6 +22,7 @@ KEY_SWITCH_TECHNIQUE = "HYBRID"      # Or "DIGIT" for the earlier approximation.
 KEY_SWITCH_DIGITS = None             # None derives a partition count from Q/P.
 HE_PACKING = "im2col"                # main(): "rotations" or "im2col".
 IM2COL_DUPLICATE_COLUMNS = True       # False models the script's single-copy packing.
+IM2COL_SKIP_ZERO_COLUMNS = True       # Do not encrypt im2col columns whose weights are all zero.
 
 INT_BITS = 64
 INT_BYTES = math.ceil(INT_BITS/8)
@@ -390,6 +391,19 @@ def _he_phase(counts, costs, config):
     return result
 
 
+def _im2col_live_columns(l, groups, channels, reduction):
+    """Per-group count of im2col columns with at least one nonzero weight.
+
+    Conv weights [Cout, Cin/g, Kh, Kw] flatten to columns (cin, kh, kw), the
+    same order as torch.nn.functional.unfold. Linear columns are input features.
+    """
+    if not IM2COL_SKIP_ZERO_COLUMNS:
+        return [reduction]*groups
+    with torch.no_grad():
+        weight = l.weight.detach().reshape(groups, channels, reduction)
+        return [int(count) for count in (weight != 0).any(dim=1).sum(dim=1).tolist()]
+
+
 def _he_im2col_layer_counts(l, input_shape, config, duplicate_columns):
     """Paper Sec. IV-A packing: X'[M,K] @ W'[K,C], one column per CT.
 
@@ -398,6 +412,11 @@ def _he_im2col_layer_counts(l, input_shape, config, duplicate_columns):
     input column floor(N/M) times (capped by C) to compute output channels in
     parallel. Otherwise split columns into ceil(M/N) ciphertexts. Plaintext
     weights are cached and reused across column chunks and batch samples.
+
+    With IM2COL_SKIP_ZERO_COLUMNS, an im2col column j whose weights W[:, j]
+    are zero for every output channel of its group is never encoded, encrypted
+    or multiplied: it contributes nothing to any output. Dense weights have no
+    such columns, so this only changes counts for column-pruned layers.
     """
     output_shape = _layer_output_shape(l, input_shape)
     if isinstance(l, nn.Conv2d):
@@ -411,24 +430,27 @@ def _he_im2col_layer_counts(l, input_shape, config, duplicate_columns):
         # output-neuron slots. Do not fuse different batch samples in one CT.
         batch = math.prod(input_shape[:-1])
         groups, rows, reduction, channels = 1, 1, l.in_features, l.out_features
+    live_per_group = _im2col_live_columns(l, groups, channels, reduction)
+    live = sum(live_per_group)
     slots = config.poly_degree
     chunks = (rows + slots - 1) // slots
     copies = min(channels, slots // rows) if duplicate_columns and rows <= slots else 1
     output_blocks = (channels + copies - 1) // copies
-    inputs = batch*groups*reduction*chunks
+    inputs = batch*live*chunks
     outputs = batch*groups*output_blocks*chunks
-    products = outputs*reduction
-    weights = groups*reduction*output_blocks
+    products = batch*output_blocks*chunks*live
+    weights = live*output_blocks
     biases = groups*output_blocks if l.bias is not None else 0
     setup = {"client": Counter(), "server": Counter()}
     inference = {"client": Counter(), "server": Counter()}
     setup["server"].update(encode_weight=weights, encode_bias=biases)
     inference["client"].update(
         encode_input=inputs, encrypt=inputs, decrypt=outputs, decode=outputs,
-        im2col_copy=batch*groups*rows*reduction if isinstance(l, nn.Conv2d) else 0,
-        pack_slot_write=batch*groups*rows*reduction*copies)
+        im2col_copy=batch*rows*live if isinstance(l, nn.Conv2d) else 0,
+        pack_slot_write=batch*rows*live*copies)
+    additions = batch*output_blocks*chunks*sum(max(count - 1, 0) for count in live_per_group)
     inference["server"].update(
-        multiply_plain=products, add_ciphertext=outputs*(reduction-1),
+        multiply_plain=products, add_ciphertext=additions,
         add_plain_bias=outputs if biases else 0,
         ciphertext_to_ntt=inputs, ciphertext_from_ntt=outputs)
     details = {
@@ -436,6 +458,7 @@ def _he_im2col_layer_counts(l, input_shape, config, duplicate_columns):
         "matrix_shape_per_sample_group": {"m": rows, "k": reduction, "n": channels},
         "batch_samples": batch, "groups": groups,
         "duplicate_columns": duplicate_columns,
+        "live_columns": live, "pruned_columns": groups*reduction - live,
         "column_copies_per_ciphertext": copies,
         "ciphertexts_per_input_column": chunks,
         "output_channel_blocks": output_blocks,
@@ -444,13 +467,13 @@ def _he_im2col_layer_counts(l, input_shape, config, duplicate_columns):
         "multiply_plain_results": products,
         "unique_weight_plaintexts": weights,
         "weight_plaintext_references_per_inference": products,
-        "im2col_elements": batch*groups*rows*reduction,
-        "input_matrix_bytes": batch*groups*rows*reduction*config.storage_word_bytes,
-        "im2col_materialized_bytes": (batch*groups*rows*reduction*config.storage_word_bytes
+        "im2col_elements": batch*rows*live,
+        "input_matrix_bytes": batch*rows*live*config.storage_word_bytes,
+        "im2col_materialized_bytes": (batch*rows*live*config.storage_word_bytes
                                       if isinstance(l, nn.Conv2d) else 0),
-        "weight_matrix_elements": groups*reduction*channels,
+        "weight_matrix_elements": live*channels,
         "output_matrix_elements": math.prod(output_shape),
-        "padded_input_slots": inputs*slots - batch*groups*rows*reduction*copies,
+        "padded_input_slots": inputs*slots - batch*rows*live*copies,
         "unused_output_slots": outputs*slots - math.prod(output_shape),
     }
     return setup, inference, details

@@ -183,6 +183,18 @@ weights across unrelated matrix entries are not deduplicated. With repeated
 columns, each weight plaintext holds different weights in its output-channel
 blocks; it is no longer one broadcast scalar across all N slots.
 
+### Pruned (all-zero) im2col columns
+
+With `IM2COL_SKIP_ZERO_COLUMNS = True` (the default), K in the table above is
+replaced by the number of *live* columns: columns j of W'[K,C] with at least
+one nonzero weight in their group. A column whose weights are zero for every
+output channel contributes nothing, so the client never encodes or encrypts
+it and the server never multiplies it. Per group the additions become
+B*Bc*T*(K_live-1). Dense weights have no all-zero columns, so baseline counts
+are unchanged; this only affects column-pruned layers (see `prune_model.ipynb`).
+Columns are ordered (cin, kh, kw), matching `torch.nn.functional.unfold`.
+Set the global to False to count dense K regardless of the weights.
+
 The paper's rough product count M*K*C/N omits ceiling/padding effects. This
 implementation uses the explicit counts above, which matter for small images
 and fully connected layers.
