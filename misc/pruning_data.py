@@ -35,7 +35,7 @@ def build_hf_imagenet_data(config, include_training=True):
         limit = config.get(key)
         if limit is not None and (not isinstance(limit, int) or limit < 1):
             raise ValueError(f"{key} must be a positive integer or None")
-    buffer_size = config.get("shuffle_buffer", 10000)
+    buffer_size = config.get("shuffle_buffer", 1000)
     if not isinstance(buffer_size, int) or buffer_size < 1:
         raise ValueError("shuffle_buffer must be a positive integer")
     weights = VGG16_Weights[config["weights"]]
