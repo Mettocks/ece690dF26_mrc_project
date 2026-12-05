@@ -1,0 +1,1 @@
+stub file for the pruning directory. Notice how it is outside the 'model' folder since pruning can be applied to the model directly before HE stuff, or even with HE stuff. both should be accounted for.
