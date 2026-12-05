@@ -34,16 +34,18 @@ $$
 
 Notice here, that each column has the same element of $b$ being multiplied by itself. For example the first column of C:
 
+
 $$
 Y_{1} = \begin{bmatrix}
 a_{11}b_{11} +\cdots + a_{1n}b_{n1} \\
 a_{21}b_{11} +\cdots + a_{2n}b_{n1} \\
 \vdots \\
-a_{m1}b_{11} +\cdots + a_{mn}b_{n1} \\
+a_{m1}b_{11} +\cdots + a_{mn}b_{n1} 
 \end{bmatrix}
 $$
 
 The first term in each row has a common term of $b$. We can factor this out of each term:
+
 
 $$
 Y_{1} =
@@ -106,20 +108,23 @@ b_{2l} \cdot
 $$
 
 Where $Y_{l}$ being a column vector of the full $Y$, with $Y$ being represented as:
+
 $$
-Y =     \left[
-        \begin{array}{c|c|c|c}
-            & & &  \\
-            & & &  \\ 
-            Y_{0} & Y_{1} & \cdots & Y_{k} \\ 
-            & & &  \\
-            & & &  \\
-        \end{array}
-    \right]
+Y =     
+    \left[ \begin{array}{c|c|c|c}
+            & & & \\
+            & & & \\
+            & & & \\
+            Y_{0} & Y_{1} & \cdots & Y_{k} \\
+            & & & \\
+            & & & \\
+            & & &
+     \end{array} \right\]
 $$
 
 ### Utilizing HE constructs
 Usefully, we can utilize this identity:
+
 $$
 b_{1l} \cdot
 \begin{bmatrix}
@@ -127,22 +132,19 @@ b_{1l} \cdot
     a_{21} \\
     \vdots \\
     a_{m1}
-\end{bmatrix}
-= 
+\end{bmatrix} = 
 \begin{bmatrix}
     b_{1l} \\
     b_{1l} \\
     \vdots \\
     b_{1l}
-\end{bmatrix}
-\circ
+\end{bmatrix} \circ
 \begin{bmatrix}
     a_{11} \\
     a_{21} \\
     \vdots \\
     a_{m1}
-\end{bmatrix}
-=
+\end{bmatrix} =
 \begin{bmatrix}
     b_{1l}a_{11} \\
     b_{1l}a_{21} \\
@@ -150,13 +152,16 @@ b_{1l} \cdot
     b_{1l}a_{m1}
 \end{bmatrix}
 $$
+
+
 Where $\circ$ represents the Hadamard Operator, which is an elementwise multiplication between two vectors of the same size.
 
 This useful in the context of the BFV scheme as the Polynomial multiplications of ciphertext-plaintext multiplications (and ciphertext-ciphertext multiplications, although not of concern here) are overlying a elementwise multiplication. Given that $\mathcal{E}(\dot)$ is the HE encryption* function, given some vector $\vec{v}$
 
 $$
-\mathcal{E}(\vec{v}) = V_{\vec{v}}(x)  
+\mathcal{E}(\vec{v}) = C_{\vec{v}}(x)  
 $$
+
 Where $C_{\vec{v}}(x)$ is the polynomial representation of data vector $\vec{v}$. If we have another vector $\vec{p}$ similarly encrypted into $C_{\vec{p}}(x)$, the ismorphic equivelence is:
 
 $$
