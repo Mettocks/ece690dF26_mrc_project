@@ -199,6 +199,8 @@ Modular Multiplication via Barett Reduction
 ### Packing Utilities
 The Packing subdirectory is used to define utilities used by both client and server to construct and deconstruct sets of plaintexts and ciphertexts
 
+The packer (C++, OpenFHE BFV-RNS) encrypts the columns of the im2col input and encodes the weights, then stores their RNS limbs in one limb-major buffer split into AXI-width tiles. See `packing/README.md` for the layout, file format and build steps.
+
 ### Other utilities
 Fast Negacyclic Number Theoretic Transform (NTT)
 Fast Inverse Negacyclic Number Theoretic Transform (iNTT)
