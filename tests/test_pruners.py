@@ -141,3 +141,18 @@ def test_finetune_and_evaluate_run():
     metrics = pruner.evaluate(loader)
     assert metrics["samples"] == 8 and 0 <= metrics["top1"] <= 100
     assert not pruner.pruned_model.training
+
+
+def test_checkpoint_roundtrip(model, tmp_path):
+    from src.pruning.checkpoint import load_pruned, save_pruned
+
+    arch = "vgg11_bn" if any(isinstance(m, nn.BatchNorm2d) for m in model.modules()) else "vgg16"
+    pruner = ChanStructPruner(model)
+    pruner.set_pruning_ratios(mixed_ratios(len(pruner.conv_layers())))
+    pruned = pruner.prune()
+    path = save_pruned(tmp_path / "run" / "model.pt", pruned, arch=arch, ratios=pruner.get_pruning_ratios())
+    reloaded, meta = load_pruned(path, with_metadata=True)
+    assert meta["ratios"] == pruner.get_pruning_ratios()
+    x = torch.randn(SMALL_INPUT)
+    with torch.no_grad():
+        torch.testing.assert_close(reloaded(x), pruned(x))
