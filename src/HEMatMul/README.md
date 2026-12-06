@@ -201,6 +201,39 @@ The Packing subdirectory is used to define utilities used by both client and ser
 
 The packer (C++, OpenFHE BFV-RNS) encrypts the columns of the im2col input and encodes the weights, then stores their RNS limbs in one limb-major buffer split into AXI-width tiles. See `packing/README.md` for the layout, file format and build steps.
 
+### Client (`client/hemm_client.py`)
+`HEMMClient` owns the BFV-RNS context and key pair. It works only on integer matrices and packages, and knows nothing about the model. Turning a layer into a matrix (im2col), quantizing to integers and reshaping the result are the caller's job.
+
+```python
+from src.HEMatMul.client.hemm_client import HEMMClient, HEParams
+
+client = HEMMClient(HEParams())        # N = 16384, t = 65537, 128-bit; or HEMMClient.load("keys/")
+client.export_public("keys_public/")   # context + public key + params for the server
+x_pkg = client.encrypt(X)              # X: int m x n, |x| < t/2  -> input HEPackage
+plan = client.plan(m, n, k)            # ciphertext counts, copy packing choice
+Y = client.decrypt(y_pkg)              # result HEPackage (or a .pkg path) -> int64 m x k
+client.save("keys/")                   # includes the secret key (written with mode 600)
+```
+
+Results are $XW \bmod t$, centered in $(-t/2, t/2)$, so the caller must keep every product entry inside that range (`client.max_abs`). With `encrypt(X, copy_pack=True)` the server must encode its weights with `copy_rows = m`.
+
+The client is a thin wrapper over the compiled `_hemm` module (`bindings/hemm_bindings.cpp`, pybind11). That module also exposes `Packer.pack_weights` and `reference_matmul`, which the server side will use.
+
+### Building the Python module
+1. Install OpenFHE v1.6.1 to a prefix. On the dev machine it lives outside the repo, in `../third_party/openfhe`. See `packing/README.md` for the commands, with `-DCMAKE_INSTALL_PREFIX=<prefix>`.
+2. Install pybind11 into the venv: `pip install pybind11`.
+3. From the repository root:
+
+```sh
+cmake -S src/HEMatMul/bindings -B build/hemm \
+      -DOpenFHE_DIR=<prefix>/lib/OpenFHE \
+      -Dpybind11_DIR=$(.venv/bin/python -m pybind11 --cmakedir) \
+      -DPython_EXECUTABLE=$PWD/.venv/bin/python
+cmake --build build/hemm -j
+```
+
+This writes `src/HEMatMul/_hemm*.so` (git-ignored, with an rpath to OpenFHE) and also builds the packer's C++ tests (`build/hemm/packing/test_he_packer`). Use CMake 3.16 or newer. On the dev machine the Xilinx `cmake` on `PATH` is too old, so call `/usr/bin/cmake`. `tests/test_hemm_client.py` is skipped until the module is built.
+
 ### Other utilities
 Fast Negacyclic Number Theoretic Transform (NTT)
 Fast Inverse Negacyclic Number Theoretic Transform (iNTT)
