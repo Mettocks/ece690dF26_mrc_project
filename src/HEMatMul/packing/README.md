@@ -9,7 +9,7 @@ It is C++ on OpenFHE because OpenFHE's Python bindings do not expose a ciphertex
 | `include/he_package.hpp`, `src/he_package.cpp` | Layout, `HEPackage`, file I/O, `reference_matmul`. Standard library only, so an FPGA host can use it without OpenFHE. |
 | `include/he_packer.hpp`, `src/he_packer.cpp` | `HEIm2colPacker`: encode/encrypt with OpenFHE, pack, unpack, decrypt. |
 | `tests/test_he_packer.cpp` | Functional tests (see below). |
-| `packing.py` | NumPy reader/writer and a Python `reference_matmul`. Tested by `tests/test_he_packing.py`. |
+| `packing.py` | NumPy reader/writer and a Python `reference_matmul`. `package_buffers` / `package_from_bytes` give the same file format in memory, for sending over the network. Tested by `tests/test_he_packing.py` and `tests/test_protocol.py`. |
 
 ## Building
 
