@@ -217,7 +217,24 @@ client.save("keys/")                   # includes the secret key (written with m
 
 Results are $XW \bmod t$, centered in $(-t/2, t/2)$, so the caller must keep every product entry inside that range (`client.max_abs`). With `encrypt(X, copy_pack=True)` the server must encode its weights with `copy_rows = m`.
 
-The client is a thin wrapper over the compiled `_hemm` module (`bindings/hemm_bindings.cpp`, pybind11). That module also exposes `Packer.pack_weights` and `reference_matmul`, which the server side will use.
+Both the client and the server are thin wrappers over the compiled `_hemm` module (`bindings/hemm_bindings.cpp`, pybind11). Things they share (`HEParams`, the names of the exported key files, loading `_hemm`) live in `he_common.py`.
+
+### Server (`server/hemm_server.py`)
+`HEMMServer` never holds the secret key. It loads the client's public export and encodes each weight matrix once as BFV plaintexts. It keeps those in memory under a name the caller chooses, then multiplies them into incoming input packages.
+
+```python
+from src.HEMatMul.server.hemm_server import HEMMServer
+
+server = HEMMServer.from_public("keys_public/")    # or HEMMServer.from_client(client) in one process
+server.store_weights("layer3", W)                  # W: int n x k; copy_rows=m if the client copy-packs
+y_pkg = server.multiply("layer3", x_pkg)           # input HEPackage (or .pkg path) -> result HEPackage
+server.weight_package("layer3", "w.pkg")           # the plaintexts in the package layout, e.g. for an accelerator
+server.save_weights("weights/")                    # stores the int matrices; load_weights re-encodes them
+```
+
+The product is plain OpenFHE with no acceleration: for every output group $g$ and row chunk $b$, `EvalMult(ct[j, b], pt[g, j])` summed with `EvalAdd` over $j$. This lives in `packing/src/he_server.cpp`, and `tests/test_hemm_server.py` checks that it matches `reference_matmul` word for word.
+
+**Memory:** every weight is broadcast across a whole plaintext. A weight set therefore holds $n \lceil k / \text{copies} \rceil$ plaintexts of $N L \cdot 8$ bytes each (256 KiB with the defaults). A full-size VGG16 conv such as $n = 576, k = 64$ needs about 9 GiB. Check `server.plaintext_bytes(n, k, copy_rows)` before storing a layer.
 
 ### Building the Python module
 1. Install OpenFHE v1.6.1 to a prefix. On the dev machine it lives outside the repo, in `../third_party/openfhe`. See `packing/README.md` for the commands, with `-DCMAKE_INSTALL_PREFIX=<prefix>`.

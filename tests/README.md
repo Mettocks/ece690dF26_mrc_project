@@ -60,7 +60,7 @@ The C++ test program (`src/HEMatMul/packing/tests/test_he_packer.cpp`) is where 
 
 ## `test_hemm_client.py`: encrypt → multiply → decrypt
 
-These use real OpenFHE encryption through the `_hemm` module. Most use N = 1024 with **no security**, for speed. One test uses the real 128-bit N = 16384 parameters. The "server" here is a stand-in: it encodes W with the packer and multiplies with the C++ `reference_matmul`. Skipped until `_hemm` is built.
+These use real OpenFHE encryption through the `_hemm` module. Most use N = 1024 with **no security**, for speed. One test uses the real 128-bit N = 16384 parameters. The "server" here is a stand-in: it encodes W with the packer and multiplies with the C++ `reference_matmul`. The real server is tested in `test_hemm_server.py`. Skipped until `_hemm` is built.
 
 | Test | What it checks | Compared against |
 |---|---|---|
@@ -76,6 +76,25 @@ These use real OpenFHE encryption through the `_hemm` module. Most use N = 1024 
 | `test_default_secure_parameters` | With the real defaults (N = 16384, t = 65537, 128-bit), OpenFHE picks 2 RNS limbs and a round trip still works. | The original X. |
 
 **Not checked:**
-- A real server (one that is not this same process).
 - Wrong *keys* with the *same* parameters. That gives garbage rather than an error, and nothing can detect it.
 - Speed.
+
+## `test_hemm_server.py`: stored weight plaintexts × client ciphertexts
+
+These use the real `HEMMServer`, which multiplies with OpenFHE `EvalMult` + `EvalAdd`. As in the client tests, most use N = 1024 with no security, and one uses the 128-bit defaults. Skipped until `_hemm` is built.
+
+| Test | What it checks | Compared against |
+|---|---|---|
+| `test_multiply_matches_numpy` | Store W, encrypt X, `multiply`, decrypt, and get `X @ W`. Cases: 1×1×1, one chunk, a full chunk (m = N), two row chunks, and copy packing with a partial last group (k = 45). The result ciphertext count matches `client.plan`. | NumPy `X @ W`. |
+| `test_openfhe_result_equals_reference_kernel` | The OpenFHE result package and the raw-package C++ `reference_matmul` give **identical words**. So the two implementations agree before decryption, not just after. | The C++ reference kernel. |
+| `test_stored_weights_are_reused` | One stored weight set answers two different inputs correctly. Shows the plaintexts are encoded once and reused. | NumPy. |
+| `test_several_named_weight_sets` | Two named weight sets multiply the same input correctly. `info` reports n, k, the plaintext count and bytes. A removed set can no longer be used. | NumPy, and n·k plaintexts by hand. |
+| `test_rejects_mismatched_operands` | Rejected with a clear error: wrong inner dimension, copy-packed input with plain weights (and the reverse), copy packing for a different m, a weight package passed as input, float weights, and out-of-range weights. | Expected errors. |
+| `test_files_and_public_only_server` | A server built **only from the client's public export** (no secret key) multiplies a `.pkg` file from the client and writes a result file, which the client decrypts to `X @ W`. The weight package writes and reads back as a weight package. | NumPy. |
+| `test_save_and_load_weights` | Saved weight sets, plain and copy-packed, reload into a fresh server and still give `X @ W`. Loading into a server with different HE parameters is refused. | NumPy. |
+| `test_default_secure_parameters` | A copy-packed product at the real 128-bit parameters (m = 196, the size of VGG16's last conv layers) decrypts to `X @ W`. | NumPy. |
+
+**Not checked:**
+- Client and server in separate processes or machines (the file-based test comes closest).
+- Speed.
+- Full-size VGG16 layers, which are too large to keep as plaintexts in a test.
