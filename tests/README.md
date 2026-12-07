@@ -79,3 +79,36 @@ These use real OpenFHE encryption through the `_hemm` module. Most use N = 1024 
 - A real server (one that is not this same process).
 - Wrong *keys* with the *same* parameters. That gives garbage rather than an error, and nothing can detect it.
 - Speed.
+
+## `test_network.py`: sockets and frames
+
+Real TCP connections on localhost, with the server in a thread.
+
+| Test | What it checks | Compared against |
+|---|---|---|
+| `test_config_defaults_and_env` | The default address is 127.0.0.1:50690. `HE_HOST` / `HE_PORT` override it, explicit arguments override those, and a bad port is rejected. | Expected values. |
+| `test_echo_frames_of_many_sizes` | Frames of 0 bytes up to 3 MB come back unchanged. | The bytes sent. |
+| `test_multi_part_frame_is_concatenated` | A frame sent as several parts (bytes, memoryview, NumPy array) arrives as their concatenation. | The joined bytes. |
+| `test_listen_on_other_interface` | A server bound to 0.0.0.0 accepts a client that connects to 127.0.0.1. | Expected reply. |
+| `test_peer_close_and_truncated_frame` | A closed peer raises `ConnectionClosed`, and a frame cut off mid-way says how many bytes arrived. | Expected errors. |
+| `test_frame_limit` | Frames over `max_frame` are refused when sending and when the peer announces one. | Expected errors. |
+| `test_connect_refused_and_retry` | Connecting to a closed port fails after the retries. | Expected error. |
+
+**Not checked:** other machines, IPv6, slow or lossy links.
+
+## `test_protocol.py`: messages, plan and a full session
+
+Packages here are random residues with N = 64, so these tests check transport and bookkeeping, not encryption. The server's compute step is the Python `reference_matmul`.
+
+| Test | What it checks | Compared against |
+|---|---|---|
+| `test_message_round_trip_and_alignment` | Type, JSON metadata (including non-ASCII) and blobs survive encode/decode, and blobs start 8-byte aligned. | The original message. |
+| `test_bad_messages_are_rejected` | Bad magic, version, type, trailing bytes and short frames raise `ProtocolError`; an `ERROR` message raises `RemoteError`. | Expected errors. |
+| `test_package_bytes_match_file` | A package blob is byte-for-byte what `save_package` writes, and parses back to the same data. | The file on disk. |
+| `test_plan_counts_and_json` | Chunk, copy and ciphertext counts for a multi-chunk, a copy-packed and a linear layer; the plan survives a JSON round trip. | Arithmetic by hand. |
+| `test_full_session_over_tcp` | **The end-to-end test.** HELLO, PLAN and three layers over a real socket. Each result the client receives equals `reference_matmul` run locally on the same input and weights, and the server saw the same plan and key blobs. | Local `reference_matmul`. |
+| `test_server_rejects_package_that_does_not_fit_plan` | A package with the wrong shape is answered with `ERROR` instead of computed on. | Expected error. |
+| `test_client_checks_before_sending_and_compute_errors_propagate` | The client refuses to send a package with the wrong moduli, and an exception in the server's compute step reaches the client as `RemoteError`. | Expected errors. |
+| `test_plan_from_model` | The plan built from a small torch model has the right names, kinds, shapes and copy-packing choices. Skipped without torch. | Arithmetic by hand. |
+
+**Not checked here:** real OpenFHE ciphertexts. `demo/he_session.py` does that between two processes once `_hemm` is built.
