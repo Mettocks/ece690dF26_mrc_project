@@ -111,4 +111,4 @@ Packages here are random residues with N = 64, so these tests check transport an
 | `test_client_checks_before_sending_and_compute_errors_propagate` | The client refuses to send a package with the wrong moduli, and an exception in the server's compute step reaches the client as `RemoteError`. | Expected errors. |
 | `test_plan_from_model` | The plan built from a small torch model has the right names, kinds, shapes and copy-packing choices. Skipped without torch. | Arithmetic by hand. |
 
-**Not checked here:** real OpenFHE ciphertexts. `demo/he_session.py` does that between two processes once `_hemm` is built.
+**Not checked:** real OpenFHE ciphertexts going through a session.

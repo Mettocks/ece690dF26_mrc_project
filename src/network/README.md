@@ -16,7 +16,7 @@ For HE protocol specific items, see ../protocol
 The server listens on **127.0.0.1:50690** by default, so only the same machine can reach it. To change it, in order of precedence:
 
 1. Pass it in code: `Server(NetworkConfig("0.0.0.0", 6000))`, or `NetworkConfig.from_env(host=..., port=...)`.
-2. Pass `--host` / `--port` to a script that uses `add_network_args` (for example `demo/he_session.py`).
+2. Pass `--host` / `--port` to a script that uses `add_network_args`.
 3. Set `HE_HOST` / `HE_PORT` in the environment (read by `NetworkConfig.from_env`).
 
 Use `0.0.0.0` (or `::` for IPv6) to accept connections on every interface, for example from the embedded client on the lab network. Port `0` asks the OS for a free port; `server.address` then gives the real one.
