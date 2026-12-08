@@ -294,18 +294,331 @@ class ChanStructPruner(Pruner):
 
 # Based on HE-PEx: https://arxiv.org/pdf/2207.03384
 class PrunePermutePackPruner(Pruner):
-    def __init__(self, model):
+    """HE-PEx (prune, permute, pack, expand) for the im2col packing in src/HEMatMul.
+
+    HE-PEx prunes weights, permutes channels so the zeros cluster into whole
+    HE tiles, drops tiles that are almost empty, and then restores ("expands")
+    the pruned weights inside the tiles that survive, because those tiles are
+    computed anyway. Here a tile is what the packer (Ye et al.) encodes as one
+    plaintext: one row k of W' (one kernel tap of one input channel) times one
+    group of ``copies`` output channels (see src/pruning/he_cost.py). A whole
+    zero row of W' is one client ciphertext (per chunk) that never has to be
+    encrypted.
+
+    Steps, per conv layer, in ``prune()``:
+
+    1. prune:   local magnitude pruning; the ``ratio`` smallest |w| of the layer.
+    2. permute: balanced k-means on output channels so that channels with the
+                same zero rows land in the same group of ``copies`` (fewer
+                nonzero tiles). The permutation is applied to the layer's
+                filters and to whatever consumes them (BatchNorm, the next
+                conv's input channels, or the first Linear's columns), so the
+                network computes exactly the same function.
+    3. pack:    remove tiles whose fraction of pruned weights is above
+                ``tile_threshold``, then rows above ``row_threshold``, then the
+                weakest remaining rows until ``row_ratio`` of the rows are gone
+                (the client-ciphertext budget).
+    4. expand:  un-prune every weight inside a surviving tile (original value).
+
+    The result has the original layer shapes, with zeros; masks are kept in
+    ``self.masks`` (name -> (C_out, C_in*kh*kw) bool) and held fixed during
+    ``finetune``. ``stage_costs`` holds he_cost.layer_cost rows after each
+    step, so the effect of every step on ciphertext counts can be inspected.
+    """
+
+    STAGES = ("dense", "prune", "permute", "pack", "expand")
+
+    def __init__(self, model: nn.Module, ratios: list[float] | None = None,
+                 row_ratios: list[float] | None = None, input_shape=None,
+                 ring_dim: int | None = None, copy_pack: bool = True,
+                 tile_threshold: float = 0.938, row_threshold: float = 1.0,
+                 permute: bool = True, expand: bool = True, permute_iters: int = 20,
+                 norm: int = 1):
         super().__init__(model)
+        from src.pruning import he_cost
+        self.input_shape = he_cost.INPUT_SHAPE if input_shape is None else tuple(input_shape)
+        self.ring_dim = he_cost.RING_DIM if ring_dim is None else ring_dim
+        self.copy_pack = copy_pack
+        self.tile_threshold = tile_threshold
+        self.row_threshold = row_threshold
+        self.permute = permute
+        self.expand = expand
+        self.permute_iters = permute_iters
+        self.norm = norm
+        n = len(self.conv_layers())
+        self._ratios = [0.0] * n
+        self._row_ratios = [0.0] * n
+        self.masks: dict[str, torch.Tensor] = {}
+        self.permutations: dict[str, torch.Tensor] = {}
+        self.stage_costs: dict[str, list[dict]] = {}
+        self._hooks = []
+        if ratios is not None or row_ratios is not None:
+            self.set_pruning_ratios(ratios if ratios is not None else [0.0] * n, row_ratios)
 
-    # def set_pruning_ratios(self, ratios: list[float]):
-    #     pass
+    # ---- Ratios -------------------------------------------------------------
 
-    # def get_pruning_ratios(self) -> list[float]:
-    #     pass
+    def set_pruning_ratios(self, ratios: list[float], row_ratios: list[float] | None = None):
+        """Per conv (forward order): weight ratio for step 1, row ratio for step 3."""
+        n = len(self.conv_layers())
+        row_ratios = [0.0] * n if row_ratios is None else row_ratios
+        for label, values in (("ratios", ratios), ("row_ratios", row_ratios)):
+            if len(values) != n:
+                raise ValueError(f"Expected {n} {label} (one per conv), got {len(values)}")
+            if any(not 0 <= r < 1 for r in values):
+                raise ValueError(f"{label} must be in [0, 1)")
+        self._ratios = [float(r) for r in ratios]
+        self._row_ratios = [float(r) for r in row_ratios]
+
+    def get_pruning_ratios(self) -> list[float]:
+        return list(self._ratios)
+
+    def get_row_ratios(self) -> list[float]:
+        return list(self._row_ratios)
+
+    def set_uniform_ratio(self, ratio: float, row_ratio: float = 0.0, skip_first: bool = False):
+        n = len(self._ratios)
+        ratios, rows = [ratio] * n, [row_ratio] * n
+        if skip_first:
+            ratios[0] = rows[0] = 0.0
+        self.set_pruning_ratios(ratios, rows)
+
+    # ---- Step 1: prune --------------------------------------------------------
+
+    @staticmethod
+    def magnitude_mask(weight: torch.Tensor, ratio: float) -> torch.Tensor:
+        """Keep-mask removing the round(ratio * numel) smallest |w| (ties by index)."""
+        flat = weight.detach().abs().flatten()
+        n_drop = round(ratio * flat.numel())
+        keep = torch.ones_like(flat, dtype=torch.bool)
+        if n_drop:
+            keep[flat.argsort(stable=True)[:n_drop]] = False
+        return keep.view_as(weight)
+
+    # ---- Step 2: permute ------------------------------------------------------
+
+    @staticmethod
+    def _tile_count(mask: torch.Tensor, assign: torch.Tensor, groups: int) -> int:
+        union = mask.new_zeros((groups, mask.shape[1]), dtype=torch.float)
+        union.index_add_(0, assign, mask.float())
+        return int((union > 0).sum())
+
+    @staticmethod
+    def _balanced_assign(cost: torch.Tensor, caps: list[int]) -> torch.Tensor:
+        """Greedy min-cost assignment of rows of cost (C, G) to groups with capacities."""
+        c, g = cost.shape
+        assign = torch.full((c,), -1, dtype=torch.long)
+        room = list(caps)
+        left = c
+        for idx in cost.flatten().argsort(stable=True).tolist():
+            ch, grp = divmod(idx, g)
+            if assign[ch] < 0 and room[grp] > 0:
+                assign[ch] = grp
+                room[grp] -= 1
+                left -= 1
+                if left == 0:
+                    break
+        return assign
+
+    @classmethod
+    def channel_permutation(cls, mask: torch.Tensor, size: int, iters: int = 20) -> torch.Tensor:
+        """Order of output channels so groups of ``size`` share zero rows.
+
+        Balanced k-means in the spirit of HE-PEx: each channel is its binary
+        row mask, a group's centroid is the fraction of its members that are
+        nonzero per row, and the cost of a channel in a group is how many rows
+        it has that the group mostly does not (the tiles it would add). The
+        best grouping seen, starting from the identity, is returned, so the
+        number of nonzero tiles never gets worse.
+        """
+        c = mask.shape[0]
+        groups = -(-c // size)
+        identity = torch.arange(c)
+        if size <= 1 or groups <= 1:
+            return identity
+        caps = [size] * (groups - 1) + [c - size * (groups - 1)]
+        m = mask.float().cpu()
+        assign = identity // size
+        best_tiles, best = cls._tile_count(m, assign, groups), assign
+        for _ in range(iters):
+            counts = torch.bincount(assign, minlength=groups).clamp(min=1).float()
+            centroid = m.new_zeros((groups, m.shape[1])).index_add_(0, assign, m) / counts[:, None]
+            new = cls._balanced_assign(m @ (1 - centroid).t(), caps)
+            tiles = cls._tile_count(m, new, groups)
+            if tiles < best_tiles:
+                best_tiles, best = tiles, new
+            if torch.equal(new, assign):
+                break
+            assign = new
+        # Channels of group 0 first, then group 1, ...; original order inside a group.
+        return (best * c + identity).argsort()
+
+    @staticmethod
+    @torch.no_grad()
+    def permute_channels(model: nn.Module, name: str, perm: torch.Tensor):
+        """Reorder conv ``name``'s filters and its consumers' inputs (in place)."""
+        chain = ChanStructPruner._consumer_chain(model)
+        modules = dict(model.named_modules())
+        pos = next(i for i, (_, _, m) in enumerate(chain) if m is modules[name])
+        conv = chain[pos][2]
+        perm = perm.to(conv.weight.device)
+
+        def replace(parent, attr, old, new):
+            setattr(parent, attr, new.train(old.training))
+
+        replace(*chain[pos], ChanStructPruner._slice_conv(conv, out_idx=perm))
+        for b_parent, b_attr, layer in chain[pos + 1:]:
+            if isinstance(layer, nn.BatchNorm2d):
+                replace(b_parent, b_attr, layer, ChanStructPruner._slice_bn(layer, perm))
+            elif isinstance(layer, nn.Conv2d):
+                replace(b_parent, b_attr, layer,
+                        ChanStructPruner._slice_conv(layer, in_idx=perm))
+                return
+            elif isinstance(layer, nn.Linear):
+                replace(b_parent, b_attr, layer, ChanStructPruner._slice_linear_inputs(
+                    layer, conv.out_channels, perm))
+                return
+            elif not isinstance(layer, (nn.ReLU, nn.MaxPool2d, nn.AvgPool2d,
+                                        nn.AdaptiveAvgPool2d, nn.Dropout, nn.Flatten)):
+                raise TypeError(f"Don't know how to permute through {type(layer).__name__}")
+        raise ValueError(f"Nothing consumes the output of {name}")
+
+    # ---- Step 3: pack ---------------------------------------------------------
+
+    def pack_mask(self, mask: torch.Tensor, weight: torch.Tensor, copies: int,
+                  row_ratio: float) -> torch.Tensor:
+        """(G, K) bool of the tiles that survive, given the step-1/2 mask (C, K)."""
+        c, k = mask.shape
+        groups = -(-c // copies)
+        padded_mask = mask.new_zeros((groups * copies, k))
+        padded_mask[:c] = mask
+        valid = torch.zeros(groups * copies, dtype=torch.bool, device=mask.device)
+        valid[:c] = True
+        sizes = valid.view(groups, copies).sum(dim=1, keepdim=True).float()
+        tile_density = padded_mask.view(groups, copies, k).sum(dim=1).float() / sizes
+        tiles = (1 - tile_density) <= self.tile_threshold
+        tiles &= tile_density > 0
+        # Rows (client ciphertexts): by zero fraction, then by a ratio budget.
+        row_density = (tiles.float() * tile_density * sizes).sum(dim=0) / c
+        tiles[:, (1 - row_density) > self.row_threshold] = False
+        n_drop = round(row_ratio * k)
+        rows = tiles.any(dim=0)
+        extra = n_drop - int((~rows).sum())
+        if extra > 0:
+            kept_w = (weight.abs() * (mask & tiles.repeat_interleave(copies, 0)[:c])) ** self.norm
+            score = kept_w.sum(dim=0)
+            score[~rows] = float("inf")
+            tiles[:, score.argsort(stable=True)[:extra]] = False
+        return tiles
+
+    # ---- Driver ---------------------------------------------------------------
 
     @torch.no_grad()
-    def prune(self):
-        raise NotImplementedError
+    def prune(self) -> nn.Module:
+        from src.pruning.he_cost import conv_packings, layer_cost
+        self._remove_hooks()
+        pruned = copy.deepcopy(self.model).eval()
+        packings = {p.name: p for p in conv_packings(pruned, self.input_shape, self.ring_dim,
+                                                       self.copy_pack)}
+        names = [name for name, _ in self.conv_layers(pruned)]
+        ratios = dict(zip(names, self._ratios))
+        row_ratios = dict(zip(names, self._row_ratios))
+
+        def weights():
+            return {n: m.weight.detach().reshape(m.out_channels, -1)
+                    for n, m in self.conv_layers(pruned)}
+
+        def record(stage, masks):
+            self.stage_costs[stage] = [layer_cost(masks[n], packings[n]) for n in names]
+
+        w = weights()
+        record("dense", {n: torch.ones_like(w[n], dtype=torch.bool) for n in names})
+
+        # 1. Prune.
+        masks = {n: self.magnitude_mask(w[n], ratios[n]) for n in names}
+        record("prune", masks)
+
+        # 2. Permute (function preserving), and carry the masks along.
+        self.permutations = {}
+        if self.permute:
+            for i, n in enumerate(names):
+                if ratios[n] == 0 and row_ratios[n] == 0:
+                    continue
+                perm = self.channel_permutation(masks[n], packings[n].copies, self.permute_iters)
+                if torch.equal(perm, torch.arange(len(perm))):
+                    continue
+                self.permutations[n] = perm
+                self.permute_channels(pruned, n, perm)
+                masks[n] = masks[n][perm.to(masks[n].device)]
+                if i + 1 < len(names):
+                    nxt = names[i + 1]
+                    m = masks[nxt]
+                    masks[nxt] = m.view(m.shape[0], len(perm), -1)[:, perm.to(m.device)].reshape(
+                        m.shape)
+            w = weights()
+        record("permute", masks)
+
+        # 3. Pack: tile and row removal.
+        tiles = {}
+        for n in names:
+            p = packings[n]
+            if ratios[n] == 0 and row_ratios[n] == 0:
+                tiles[n] = torch.ones((p.groups, p.k), dtype=torch.bool, device=masks[n].device)
+                continue
+            tiles[n] = self.pack_mask(masks[n], w[n], p.copies, row_ratios[n])
+            masks[n] = masks[n] & tiles[n].repeat_interleave(p.copies, 0)[:p.c]
+        record("pack", masks)
+
+        # 4. Expand: everything inside a surviving tile comes back.
+        if self.expand:
+            for n in names:
+                masks[n] = tiles[n].repeat_interleave(packings[n].copies, 0)[:packings[n].c]
+        record("expand", masks)
+
+        self.masks = masks
+        self.pruned_model = pruned.eval()
+        self.apply_masks()
+        return self.pruned_model
+
+    # ---- Masks during training -----------------------------------------------
+
+    @torch.no_grad()
+    def apply_masks(self):
+        for name, conv in self.conv_layers(self._require_pruned()):
+            conv.weight.mul_(self.masks[name].view_as(conv.weight).to(conv.weight.dtype))
+
+    def _remove_hooks(self):
+        for handle in self._hooks:
+            handle.remove()
+        self._hooks = []
+
+    def _install_hooks(self):
+        """Zero the gradient of pruned weights, so SGD (with momentum and weight
+        decay) leaves them at exactly zero."""
+        self._remove_hooks()
+        for name, conv in self.conv_layers(self._require_pruned()):
+            mask = self.masks[name].view_as(conv.weight).to(conv.weight.dtype)
+            self._hooks.append(conv.weight.register_hook(lambda g, m=mask: g * m))
+
+    def finetune(self, *args, **kwargs) -> list[dict]:
+        self._install_hooks()
+        try:
+            return super().finetune(*args, **kwargs)
+        finally:
+            self._remove_hooks()
+            self.apply_masks()
+
+    # ---- Reporting -------------------------------------------------------------
+
+    def summary(self) -> list[dict]:
+        """he_cost.layer_cost rows of the final pruned model, with the ratios."""
+        self._require_pruned()
+        return [{**cost, "ratio": r, "row_ratio": rr, "permuted": cost["name"] in self.permutations}
+                for cost, r, rr in zip(self.stage_costs["expand"], self._ratios, self._row_ratios)]
+
+    def stage_totals(self) -> dict[str, dict]:
+        """he_cost.totals after every step (dense, prune, permute, pack, expand)."""
+        from src.pruning.he_cost import totals
+        return {stage: totals(costs) for stage, costs in self.stage_costs.items()}
 
 
 # Based on Hunter: https://dl.acm.org/doi/10.1145/3488932.3517401
