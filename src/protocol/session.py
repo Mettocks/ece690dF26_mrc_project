@@ -158,8 +158,15 @@ class ServerSession:
         self.hello: Hello | None = None
         self.plan: ComputationPlan | None = None
 
-    def handshake(self) -> tuple[Hello, ComputationPlan]:
-        """Receive HELLO and PLAN, answering READY to each."""
+    def handshake(self, accept: Callable[[Hello, ComputationPlan], None] | None = None
+                  ) -> tuple[Hello, ComputationPlan]:
+        """Receive HELLO and PLAN, answering READY to each.
+
+        ``accept(hello, plan)``, if given, runs before the final READY. Anything
+        it raises (for example: no weights for a layer in the plan, or a
+        plaintext modulus the model was not encoded for) is sent to the client
+        as ERROR and re-raised here.
+        """
         try:
             msg = receive(self.conn).expect(MessageType.HELLO)
             hello = Hello(msg.meta["params"], tuple(msg.meta["moduli"]),
@@ -170,6 +177,14 @@ class ServerSession:
         except (ProtocolError, KeyError, TypeError, ValueError) as error:
             _send_error(self.conn, error)
             raise
+        if accept is not None:
+            try:
+                accept(hello, plan)
+            except RemoteError:
+                raise
+            except Exception as error:
+                _send_error(self.conn, error)
+                raise
         send(self.conn, Message(MessageType.READY))
         self.hello, self.plan = hello, plan
         return hello, plan

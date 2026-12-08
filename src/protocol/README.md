@@ -54,6 +54,8 @@ with Server(NetworkConfig.from_env()) as server, server.accept() as conn:
     session.serve(lambda spec, x_pkg, s: kernel(x_pkg, weights_for(spec)))
 ```
 
+`handshake(accept)` takes an optional `accept(hello, plan)` callback that runs before the last READY; whatever it raises goes back to the client as `ERROR`, so a server can refuse a plan it has no weights for before any ciphertext is sent (`scripts/start_server.py` uses this).
+
 `serve` calls the compute function once per layer, in plan order. It can return an `HEPackage` or a raw result payload of shape `(L, T, 2, N)` (what `packing.reference_matmul` returns), which is wrapped for you. Before calling it, the server checks that the package's kind, $N$, $t$, moduli, matrix shape, copy count and ciphertext count match HELLO and the plan; the client checks the result the same way. A mismatch is sent back as `ERROR` instead of being computed on.
 
 ## Message layout
