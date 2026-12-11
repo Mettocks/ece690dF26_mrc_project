@@ -26,3 +26,5 @@ Pruned models and results go to `runs/pruned/<method>/<run name>/` at the repo r
     <run name>/<experiment>/model.pt       load with src.pruning.checkpoint.load_pruned
 
 ImageNet from Hugging Face needs `huggingface-cli login` with access to `ILSVRC/imagenet-1k`.
+## Notebooks
+- `hepex_prune.ipynb`: HE-PEx (prune, permute, pack, expand) on VGG16 with `PrunePermutePackPruner`, tiles matched to the im2col packer in `src/HEMatMul`. Prints client input ciphertexts, ct x pt multiplications and result ciphertexts after every step, compares against channel pruning at the same client-ciphertext budget, and evaluates and fine-tunes on CIFAR-100 (`DATA_SOURCE = "cifar100"`, the same hold-out as `chan_prune.ipynb`; `"none"` for counts only, `"imagenet_hf"` for an ImageNet model). The baseline is `MODEL_PATH`, a run directory or `.pt` file (default `runs/vgg16-cifar100-fp32-pretrained`). Results go to `runs/vgg16-hepex-cifar100/`.
