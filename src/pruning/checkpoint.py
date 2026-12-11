@@ -70,6 +70,38 @@ def save_pruned(path, model: nn.Module, arch: str = "vgg16", **metadata) -> Path
     return path
 
 
+def load_any(path, device="cpu"):
+    """Load a VGG model from any checkpoint this project writes.
+
+    Accepts a save_pruned checkpoint, a training checkpoint ({"model": state_dict,
+    "config": {...}, ...}, as written by scripts/vgg16_train_baseline.ipynb), or a
+    bare state_dict. Pruned (smaller) shapes and the number of classes are taken
+    from the state_dict; "_bn" is added to the architecture if it has BatchNorm.
+
+    Returns (model in eval mode, arch, config) where config is the training
+    config or save_pruned metadata ({} for a bare state_dict).
+    """
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    config = {}
+    if isinstance(checkpoint, dict) and checkpoint.get("format") == CHECKPOINT_FORMAT \
+            and "arch" in checkpoint:
+        arch, state_dict = checkpoint["arch"], checkpoint["state_dict"]
+        config = checkpoint.get("metadata", {})
+    elif isinstance(checkpoint, dict) and "model" in checkpoint:
+        arch, state_dict = "vgg16", checkpoint["model"]
+        config = checkpoint.get("config", {}) or {}
+    elif isinstance(checkpoint, dict) and all(isinstance(v, torch.Tensor) for v in checkpoint.values()):
+        arch, state_dict = "vgg16", checkpoint
+    else:
+        raise ValueError(f"{path}: not a recognized checkpoint")
+    if any(k.endswith("running_mean") for k in state_dict) and not arch.endswith("_bn"):
+        arch += "_bn"
+    linears = [k for k in state_dict if k.startswith("classifier") and k.endswith("weight")]
+    num_classes = state_dict[linears[-1]].shape[0]
+    model = model_from_state_dict(arch, state_dict, num_classes).to(device)
+    return model, arch, config
+
+
 def load_pruned(path, device="cpu", with_metadata: bool = False):
     """Load a checkpoint written by save_pruned; returns model (and metadata)."""
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)

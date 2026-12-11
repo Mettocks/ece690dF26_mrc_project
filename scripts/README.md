@@ -2,6 +2,7 @@ ipynbs and other scripts to actually execute pruning, training, etc.
 
 Run the notebooks with the repo's `.venv` kernel. Start Jupyter from `scripts/` (or anywhere: `script_utils` puts the repo root on the import path).
 
+- `vgg16_train_baseline.ipynb`: trains the fp32 VGG16 baseline on CIFAR-100 at 224×224 (by default fine-tuned from ImageNet weights; `PRETRAINED = 0` for from scratch). Holds out 5,000 training images to pick the best epoch and reports the official test set once at the end. Writes `runs/vgg16-cifar100-fp32-<pretrained|scratch>/best.pt`, which `he_encode_model.ipynb` loads as its `CHECKPOINT`. Settings can be overridden with `TRAIN_*` environment variables; `RESUME = 1` continues from `last.pt`.
 - `chan_prune.ipynb`: channel-structured pruning (`ChanStructPruner`). Sweeps pruning ratios, fine-tunes, and saves each pruned VGG16.
 - `start_server.py`: the HE inference server. Loads an integer-encoded model (`encoded.pt` from `misc/he_encode_model.ipynb`), listens, and answers every client: takes the client's BFV settings and public key from HELLO, checks its PLAN against the model (t, layer names, matmul shapes), then encodes each conv layer's weights and returns `X' W'` for every LAYER_INPUT. `--once` exits after one inference; `--preencode` encodes all layers up front and keeps them for later clients with the same keys (much more memory).
 

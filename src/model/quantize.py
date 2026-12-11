@@ -99,17 +99,17 @@ def conv_blocks(model: nn.Module):
 
 
 def folded_conv_params(block):
-    """(weight, bias) of the conv with any following BatchNorm folded in, float64."""
+    """(weight, bias) of the conv with any following BatchNorm folded in, float64 on CPU."""
     conv, bn = block["conv"], block["bn"]
-    weight = conv.weight.detach().double()
-    bias = (conv.bias.detach().double() if conv.bias is not None
+    weight = conv.weight.detach().cpu().double()
+    bias = (conv.bias.detach().cpu().double() if conv.bias is not None
             else torch.zeros(conv.out_channels, dtype=torch.float64))
     if bn is not None:
-        gamma = bn.weight.detach().double() if bn.affine else torch.ones_like(bias)
-        beta = bn.bias.detach().double() if bn.affine else torch.zeros_like(bias)
-        scale = gamma / torch.sqrt(bn.running_var.double() + bn.eps)
+        gamma = bn.weight.detach().cpu().double() if bn.affine else torch.ones_like(bias)
+        beta = bn.bias.detach().cpu().double() if bn.affine else torch.zeros_like(bias)
+        scale = gamma / torch.sqrt(bn.running_var.detach().cpu().double() + bn.eps)
         weight = weight * scale.view(-1, 1, 1, 1)
-        bias = (bias - bn.running_mean.double()) * scale + beta
+        bias = (bias - bn.running_mean.detach().cpu().double()) * scale + beta
     return weight, bias
 
 
@@ -304,10 +304,34 @@ def conv_accumulate(layer, x_q: torch.Tensor):
     return acc, out_hw
 
 
+# float64 holds every integer below 2**53 exactly, so a float64 conv whose
+# partial sums all stay below that is bit-exact whatever the summation order.
+_FLOAT64_EXACT = 2 ** 53
+
+
+def conv_accumulate_float(layer, x_q: torch.Tensor):
+    """Same result as conv_accumulate, as [N, C, H_out, W_out] int64, via a float64 conv.
+
+    For CUDA, which has no int64 matmul or conv kernels. Every partial sum is
+    an integer no larger than the layer's guaranteed bound, far below 2**53,
+    so the float64 result is exact; it is checked to be integral as a guard
+    against an inexact (FFT / Winograd) conv algorithm.
+    """
+    w_q = layer["weight_q"]
+    if layer["acc_bound_max"] + int(layer["bias_q"].abs().max()) >= _FLOAT64_EXACT:
+        raise ValueError(f"{layer['name']}: accumulator bound too large for an exact float64 conv")
+    weight = w_q.t().reshape(layer["out_channels"], layer["in_channels"], *layer["kernel_size"])
+    acc = nn.functional.conv2d(x_q.double(), weight.to(x_q.device, torch.float64), None,
+                               layer["stride"], layer["padding"], layer["dilation"])
+    if not torch.equal(acc, acc.round()):
+        raise RuntimeError(f"{layer['name']}: float64 conv was not exact")
+    return acc.long() + layer["bias_q"].to(x_q.device).view(1, -1, 1, 1)
+
+
 def requantize(layer, v: torch.Tensor) -> torch.Tensor:
     """Integer v >= 0 ([N, C, H, W], acc units) -> next layer's input, integers only."""
-    M = layer["requant_multiplier"].view(1, -1, 1, 1)
-    shift = layer["requant_shift"].view(1, -1, 1, 1)
+    M = layer["requant_multiplier"].to(v.device).view(1, -1, 1, 1)
+    shift = layer["requant_shift"].to(v.device).view(1, -1, 1, 1)
     out = (v * M + (1 << (shift - 1))) >> shift
     return out.clamp(0, layer["output_qmax"])
 
@@ -322,8 +346,10 @@ def _maxpool(layer, x):
 def run_features_int(encoded, x: torch.Tensor, simulate_he: bool = True, stats: dict = None):
     """Run model.features on integers; returns the float features output.
 
-    x is a normalized float image batch. Every conv runs as an int64 im2col
-    matmul; ReLU, max-pool and requantization run on integers. With
+    x is a normalized float image batch. On CPU every conv runs as an int64
+    im2col matmul; on CUDA as an exact float64 conv (conv_accumulate_float),
+    which gives the same integers. ReLU, max-pool and requantization run on
+    integers, on x's device. With
     simulate_he, each accumulator is reduced mod t to the centered range, as
     BFV decryption would, so an overflow shows up as an accuracy loss instead
     of being hidden by int64. stats, if given, collects per layer the largest
@@ -333,7 +359,11 @@ def run_features_int(encoded, x: torch.Tensor, simulate_he: bool = True, stats: 
     x_q = quantize_input(encoded, x)
     layers = encoded["layers"]
     for i, layer in enumerate(layers):
-        acc, out_hw = conv_accumulate(layer, x_q)
+        if x_q.is_cuda:
+            acc = conv_accumulate_float(layer, x_q)                   # [N, C, H, W]
+        else:
+            acc, out_hw = conv_accumulate(layer, x_q)
+            acc = matrix_to_feature_map(acc, out_hw)                  # [N, C, H, W]
         if stats is not None:
             s = stats.setdefault(layer["name"], {"max_abs_acc": 0, "wrapped": 0, "values": 0})
             s["max_abs_acc"] = max(s["max_abs_acc"], int(acc.abs().max()))
@@ -341,7 +371,7 @@ def run_features_int(encoded, x: torch.Tensor, simulate_he: bool = True, stats: 
             s["values"] += acc.numel()
         if simulate_he:
             acc = centered_mod(acc, t)
-        v = matrix_to_feature_map(acc, out_hw)                   # [N, C, H, W]
+        v = acc
         if layer["relu"]:
             v = v.clamp(min=0)
         if layer["pool"] is not None:
@@ -351,12 +381,13 @@ def run_features_int(encoded, x: torch.Tensor, simulate_he: bool = True, stats: 
                 raise NotImplementedError("requantize expects a ReLU before the next conv")
             x_q = requantize(layer, v)
         else:
-            return v.double() * layer["output_scale"].double().view(1, -1, 1, 1)
+            return v.double() * layer["output_scale"].to(v.device, torch.float64).view(1, -1, 1, 1)
 
 
 @torch.no_grad()
 def forward_int(model: nn.Module, encoded, x: torch.Tensor, simulate_he=True, stats=None):
     """Logits with integer conv layers and the model's own fp32 avgpool + classifier."""
+    x = x.to(next(model.parameters()).device)
     feats = run_features_int(encoded, x, simulate_he, stats).float()
     feats = model.avgpool(feats)
     return model.classifier(torch.flatten(feats, 1))

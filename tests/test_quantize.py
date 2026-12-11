@@ -68,6 +68,18 @@ def test_integer_conv_is_exact(setup):
     assert torch.equal(acc.transpose(1, 2).reshape(ref.shape), ref.long())
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_path_matches_cpu(setup):
+    model, x, ranges = setup
+    for t in (T30, 65537):          # 65537 wraps, so centered_mod is exercised too
+        encoded = quantize_model(model, ranges, QuantConfig(plain_modulus=t))
+        stats_cpu, stats_gpu = {}, {}
+        cpu = run_features_int(encoded, x, stats=stats_cpu)
+        gpu = run_features_int(encoded, x.cuda(), stats=stats_gpu)
+        assert torch.equal(cpu, gpu.cpu())
+        assert stats_cpu == stats_gpu
+
+
 def test_int8_tracks_fp32(setup):
     model, x, ranges = setup
     encoded = quantize_model(model, ranges, QuantConfig(plain_modulus=T30))
