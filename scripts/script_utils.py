@@ -62,8 +62,16 @@ class DataConfig:
         "imagenet_hf"      stream ILSVRC/imagenet-1k from Hugging Face (needs a
                            logged-in HF token with access to the dataset)
         "imagenet_folder"  local ImageFolder tree with train/ and val/ under root
+        "cifar100"         torchvision CIFAR-100 under root (cifar-100-python/),
+                           upscaled to image_size. Validation is a seeded hold-out
+                           of the training split (the first `holdout` images of
+                           randperm(50000, seed=split_seed)), the same split
+                           scripts/vgg16_train_baseline.ipynb trains around, so
+                           fine-tuning never sees validation images and the
+                           official test set stays untouched.
         "fake"             random tensors; only for checking the pipeline runs
-    Sample limits of None use the whole split (50,000 validation images).
+    Sample limits of None use the whole split (50,000 ImageNet validation
+    images; the 45,000 / 5,000 CIFAR-100 train / hold-out images).
     """
     source: str = "imagenet_hf"
     root: str | None = None
@@ -75,6 +83,9 @@ class DataConfig:
     shuffle_buffer: int = 1_000
     seed: int = 0
     image_size: int = 224
+    holdout: int = 5_000      # cifar100: size of the validation hold-out
+    split_seed: int = 0       # cifar100: seed of the train / hold-out split
+    num_classes: int = 1000   # fake: label range
 
 
 class _Collator:
@@ -89,6 +100,23 @@ class _Collator:
             raise ValueError("Unlabeled records (test split?) cannot be used")
         images = torch.stack([self.transform(r["image"].convert("RGB")) for r in records])
         return images, labels
+
+
+def _cifar_transforms(image_size: int):
+    """Upscale CIFAR the way vgg16_train_baseline.ipynb and he_encode_model.ipynb do."""
+    from torchvision import transforms
+
+    mean, std = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
+    resize = round(image_size * 256 / 224)
+    train = transforms.Compose([
+        transforms.Resize(resize), transforms.RandomCrop(image_size),
+        transforms.RandomHorizontalFlip(), transforms.ToTensor(), transforms.Normalize(mean, std),
+    ])
+    val = transforms.Compose([
+        transforms.Resize(resize), transforms.CenterCrop(image_size),
+        transforms.ToTensor(), transforms.Normalize(mean, std),
+    ])
+    return train, val
 
 
 def _transforms(image_size: int):
@@ -106,7 +134,7 @@ def _transforms(image_size: int):
 
 def build_loaders(cfg: DataConfig, need_train: bool = True):
     """Return (train_loader or None, val_loader). Never touches a test split."""
-    train_tf, val_tf = _transforms(cfg.image_size)
+    train_tf, val_tf = (_cifar_transforms if cfg.source == "cifar100" else _transforms)(cfg.image_size)
     collate_train = collate_val = None
 
     if cfg.source == "fake":
@@ -114,9 +142,9 @@ def build_loaders(cfg: DataConfig, need_train: bool = True):
         n_train, n_val = cfg.train_samples or 32, cfg.val_samples or 32
         shape = (3, cfg.image_size, cfg.image_size)
         train = TensorDataset(torch.randn(n_train, *shape, generator=g),
-                              torch.randint(0, 1000, (n_train,), generator=g))
+                              torch.randint(0, cfg.num_classes, (n_train,), generator=g))
         val = TensorDataset(torch.randn(n_val, *shape, generator=g),
-                            torch.randint(0, 1000, (n_val,), generator=g))
+                            torch.randint(0, cfg.num_classes, (n_val,), generator=g))
     elif cfg.source == "imagenet_hf":
         from datasets import load_dataset
 
@@ -144,6 +172,22 @@ def build_loaders(cfg: DataConfig, need_train: bool = True):
         if train is not None and cfg.train_samples is not None:
             train = torch.utils.data.Subset(
                 train, torch.randperm(len(train), generator=g)[:cfg.train_samples].tolist())
+    elif cfg.source == "cifar100":
+        from torchvision import datasets
+
+        root = Path(cfg.root or "")
+        if not (root / "cifar-100-python").is_dir():
+            raise ValueError(f"Missing {root / 'cifar-100-python'}: set root to the CIFAR-100 folder")
+        perm = torch.randperm(50_000, generator=torch.Generator().manual_seed(cfg.split_seed)).tolist()
+        val_idx, train_idx = perm[:cfg.holdout], perm[cfg.holdout:]
+        g = torch.Generator().manual_seed(cfg.seed)
+        if cfg.val_samples is not None:
+            val_idx = [val_idx[i] for i in torch.randperm(len(val_idx), generator=g)[:cfg.val_samples]]
+        if cfg.train_samples is not None:
+            train_idx = [train_idx[i] for i in torch.randperm(len(train_idx), generator=g)[:cfg.train_samples]]
+        val = torch.utils.data.Subset(datasets.CIFAR100(root, train=True, transform=val_tf), val_idx)
+        train = (torch.utils.data.Subset(datasets.CIFAR100(root, train=True, transform=train_tf), train_idx)
+                 if need_train else None)
     else:
         raise ValueError(f"Unknown data source {cfg.source!r}")
 
@@ -154,6 +198,7 @@ def build_loaders(cfg: DataConfig, need_train: bool = True):
             data, batch_size=cfg.batch_size, collate_fn=collate,
             shuffle=shuffle and not isinstance(data, IterableDataset),
             num_workers=cfg.workers, pin_memory=torch.cuda.is_available(),
+            persistent_workers=cfg.workers > 0,
             generator=torch.Generator().manual_seed(cfg.seed),
         )
 

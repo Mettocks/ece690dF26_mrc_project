@@ -156,3 +156,32 @@ def test_checkpoint_roundtrip(model, tmp_path):
     x = torch.randn(SMALL_INPUT)
     with torch.no_grad():
         torch.testing.assert_close(reloaded(x), pruned(x))
+
+
+def test_load_any_reads_every_checkpoint_format(tmp_path):
+    """Training checkpoints, save_pruned files and bare state dicts all load (CIFAR-100 head)."""
+    from src.pruning.checkpoint import load_any, save_pruned
+
+    torch.manual_seed(0)
+    pruner = ChanStructPruner(vgg16(weights=None, num_classes=100).eval())
+    pruner.set_uniform_ratio(0.75)                      # small files, and non-stock shapes
+    pruned = pruner.prune().eval()
+    state = pruned.state_dict()
+    config = {"image_size": 224, "seed": 3, "holdout": 5000}
+    paths = {
+        "train": tmp_path / "best.pt",
+        "pruned": save_pruned(tmp_path / "model.pt", pruned, arch="vgg16", ratios=[0.75]),
+        "bare": tmp_path / "bare.pt",
+    }
+    torch.save({"model": state, "config": config, "classes": [str(i) for i in range(100)]}, paths["train"])
+    torch.save(state, paths["bare"])
+
+    x = torch.randn(1, 3, 32, 32)
+    with torch.no_grad():
+        expected = pruned(x)
+        for kind, path in paths.items():
+            model, arch, cfg = load_any(path)
+            assert arch == "vgg16" and not model.training
+            assert model.classifier[-1].out_features == 100
+            torch.testing.assert_close(model(x), expected)
+            assert cfg == {"train": config, "pruned": {"ratios": [0.75]}, "bare": {}}[kind]
