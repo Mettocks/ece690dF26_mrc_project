@@ -2,3 +2,7 @@ torch
 torchvision
 numpy
 pytest
+datasets
+pandas
+tqdm
+pybind11

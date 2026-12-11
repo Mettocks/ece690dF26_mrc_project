@@ -4,6 +4,7 @@ This directory is meant to hold python code relating to the model and any retrai
 ## Files
 - `model.py`: VGG16 with torchvision's default ImageNet weights (`VGG16_Weights.DEFAULT`), its preprocessing transform, and `conv_layers()`, which lists every Conv2d with the input/output shape it sees.
 - `im2col.py`: turns each Conv2d into one matrix multiplication, $Y = X' W' + b$.
+- `quantize.py`: encodes the conv layers to integers for BFV and runs them with integer arithmetic only (see below). Driven by `misc/he_encode_model.ipynb`.
 
 Run from the repository root:
 
@@ -57,3 +58,14 @@ VGG16 at 224x224 (all convs are 3x3, stride 1, padding 1):
 | features.24, .26, .28 | 196 | 4608 | 512 |
 
 Grouped convolutions and non-zero padding modes are not supported (VGG16 uses neither).
+
+## Integer encoding for BFV (`quantize.py`)
+BFV works on integers mod the plaintext modulus $t$, and OpenFHE decrypts to $(-t/2, t/2)$. What has to fit is the accumulated product $X'_q W'_q + b_q$, not the operands: with $K$ up to 4608, even 4-bit operands can overflow $t = 65537$.
+
+Measured with OpenFHE (N = 16384, depth 1, 128-bit): any $t$ up to about $2^{40}$ gives the same 2-limb, 525 KB ciphertext and decrypts a 4608-term ct×pt accumulation exactly, and the slot count (so the ciphertext count) does not depend on $t$. The default is therefore int8 activations and weights with $t$ = `bfv_plain_modulus(30)` = 1073872897; set `HEParams(plain_modulus=...)` to match.
+
+- `calibrate(model, batches)`: per-conv input ranges from real data.
+- `quantize_model(model, ranges, QuantConfig(...))`: per-channel symmetric weights, per-layer activation scales, integer bias, fixed-point requantization, BatchNorm folded. Returns a dict with one entry per conv; `weight_q` is $W'$ as `[K, C]` int32 for the packer.
+- `run_features_int(encoded, x)` / `forward_int(model, encoded, x)`: integer conv (int64 im2col matmul) with ReLU, max-pool and requantization on integers; the accumulator is reduced mod $t$ as HE would, and `stats` counts any wraps. FC layers stay fp32.
+- `accumulator_bound`, `bound_report`, `min_plain_modulus_bits`: the guaranteed worst-case $|acc|$ per channel and the $t$ it needs.
+- `export_encoded` / `load_encoded`: save and load (`weights_only=True`).

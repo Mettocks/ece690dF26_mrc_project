@@ -33,7 +33,7 @@ set(OPENFHE_INCLUDES
     ${OpenFHE_INCLUDE}/binfhe)
 separate_arguments(OPENFHE_CXX_FLAGS UNIX_COMMAND "${OpenFHE_CXX_FLAGS}")
 
-add_library(he_packer STATIC src/he_packer.cpp)
+add_library(he_packer STATIC src/he_packer.cpp src/he_server.cpp)
 target_include_directories(he_packer PUBLIC include ${OPENFHE_INCLUDES})
 target_compile_options(he_packer PUBLIC ${OPENFHE_CXX_FLAGS})
 target_link_directories(he_packer PUBLIC ${OpenFHE_LIBDIR} ${OPENMP_LIBRARIES})

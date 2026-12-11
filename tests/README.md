@@ -60,7 +60,7 @@ The C++ test program (`src/HEMatMul/packing/tests/test_he_packer.cpp`) is where 
 
 ## `test_hemm_client.py`: encrypt → multiply → decrypt
 
-These use real OpenFHE encryption through the `_hemm` module. Most use N = 1024 with **no security**, for speed. One test uses the real 128-bit N = 16384 parameters. The "server" here is a stand-in: it encodes W with the packer and multiplies with the C++ `reference_matmul`. Skipped until `_hemm` is built.
+These use real OpenFHE encryption through the `_hemm` module. Most use N = 1024 with **no security**, for speed. One test uses the real 128-bit N = 16384 parameters. The "server" here is a stand-in: it encodes W with the packer and multiplies with the C++ `reference_matmul`. The real server is tested in `test_hemm_server.py`. Skipped until `_hemm` is built.
 
 | Test | What it checks | Compared against |
 |---|---|---|
@@ -76,6 +76,58 @@ These use real OpenFHE encryption through the `_hemm` module. Most use N = 1024 
 | `test_default_secure_parameters` | With the real defaults (N = 16384, t = 65537, 128-bit), OpenFHE picks 2 RNS limbs and a round trip still works. | The original X. |
 
 **Not checked:**
-- A real server (one that is not this same process).
 - Wrong *keys* with the *same* parameters. That gives garbage rather than an error, and nothing can detect it.
 - Speed.
+
+## `test_network.py`: sockets and frames
+
+Real TCP connections on localhost, with the server in a thread.
+
+| Test | What it checks | Compared against |
+|---|---|---|
+| `test_config_defaults_and_env` | The default address is 127.0.0.1:50690. `HE_HOST` / `HE_PORT` override it, explicit arguments override those, and a bad port is rejected. | Expected values. |
+| `test_echo_frames_of_many_sizes` | Frames of 0 bytes up to 3 MB come back unchanged. | The bytes sent. |
+| `test_multi_part_frame_is_concatenated` | A frame sent as several parts (bytes, memoryview, NumPy array) arrives as their concatenation. | The joined bytes. |
+| `test_listen_on_other_interface` | A server bound to 0.0.0.0 accepts a client that connects to 127.0.0.1. | Expected reply. |
+| `test_peer_close_and_truncated_frame` | A closed peer raises `ConnectionClosed`, and a frame cut off mid-way says how many bytes arrived. | Expected errors. |
+| `test_frame_limit` | Frames over `max_frame` are refused when sending and when the peer announces one. | Expected errors. |
+| `test_connect_refused_and_retry` | Connecting to a closed port fails after the retries. | Expected error. |
+
+**Not checked:** other machines, IPv6, slow or lossy links.
+
+## `test_protocol.py`: messages, plan and a full session
+
+Packages here are random residues with N = 64, so these tests check transport and bookkeeping, not encryption. The server's compute step is the Python `reference_matmul`.
+
+| Test | What it checks | Compared against |
+|---|---|---|
+| `test_message_round_trip_and_alignment` | Type, JSON metadata (including non-ASCII) and blobs survive encode/decode, and blobs start 8-byte aligned. | The original message. |
+| `test_bad_messages_are_rejected` | Bad magic, version, type, trailing bytes and short frames raise `ProtocolError`; an `ERROR` message raises `RemoteError`. | Expected errors. |
+| `test_package_bytes_match_file` | A package blob is byte-for-byte what `save_package` writes, and parses back to the same data. | The file on disk. |
+| `test_plan_counts_and_json` | Chunk, copy and ciphertext counts for a multi-chunk, a copy-packed and a linear layer; the plan survives a JSON round trip. | Arithmetic by hand. |
+| `test_full_session_over_tcp` | **The end-to-end test.** HELLO, PLAN and three layers over a real socket. Each result the client receives equals `reference_matmul` run locally on the same input and weights, and the server saw the same plan and key blobs. | Local `reference_matmul`. |
+| `test_server_rejects_package_that_does_not_fit_plan` | A package with the wrong shape is answered with `ERROR` instead of computed on. | Expected error. |
+| `test_client_checks_before_sending_and_compute_errors_propagate` | The client refuses to send a package with the wrong moduli, and an exception in the server's compute step reaches the client as `RemoteError`. | Expected errors. |
+| `test_plan_from_model` | The plan built from a small torch model has the right names, kinds, shapes and copy-packing choices. Skipped without torch. | Arithmetic by hand. |
+
+**Not checked:** real OpenFHE ciphertexts going through a session.
+
+## `test_hemm_server.py`: stored weight plaintexts × client ciphertexts
+
+These use the real `HEMMServer`, which multiplies with OpenFHE `EvalMult` + `EvalAdd`. As in the client tests, most use N = 1024 with no security, and one uses the 128-bit defaults. Skipped until `_hemm` is built.
+
+| Test | What it checks | Compared against |
+|---|---|---|
+| `test_multiply_matches_numpy` | Store W, encrypt X, `multiply`, decrypt, and get `X @ W`. Cases: 1×1×1, one chunk, a full chunk (m = N), two row chunks, and copy packing with a partial last group (k = 45). The result ciphertext count matches `client.plan`. | NumPy `X @ W`. |
+| `test_openfhe_result_equals_reference_kernel` | The OpenFHE result package and the raw-package C++ `reference_matmul` give **identical words**. So the two implementations agree before decryption, not just after. | The C++ reference kernel. |
+| `test_stored_weights_are_reused` | One stored weight set answers two different inputs correctly. Shows the plaintexts are encoded once and reused. | NumPy. |
+| `test_several_named_weight_sets` | Two named weight sets multiply the same input correctly. `info` reports n, k, the plaintext count and bytes. A removed set can no longer be used. | NumPy, and n·k plaintexts by hand. |
+| `test_rejects_mismatched_operands` | Rejected with a clear error: wrong inner dimension, copy-packed input with plain weights (and the reverse), copy packing for a different m, a weight package passed as input, float weights, and out-of-range weights. | Expected errors. |
+| `test_files_and_public_only_server` | A server built **only from the client's public export** (no secret key) multiplies a `.pkg` file from the client and writes a result file, which the client decrypts to `X @ W`. The weight package writes and reads back as a weight package. | NumPy. |
+| `test_save_and_load_weights` | Saved weight sets, plain and copy-packed, reload into a fresh server and still give `X @ W`. Loading into a server with different HE parameters is refused. | NumPy. |
+| `test_default_secure_parameters` | A copy-packed product at the real 128-bit parameters (m = 196, the size of VGG16's last conv layers) decrypts to `X @ W`. | NumPy. |
+
+**Not checked:**
+- Client and server in separate processes or machines (the file-based test comes closest).
+- Speed.
+- Full-size VGG16 layers, which are too large to keep as plaintexts in a test.

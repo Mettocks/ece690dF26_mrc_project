@@ -5,6 +5,8 @@
  *   Context     BFV-RNS crypto context (create, key generation, serialization)
  *   PublicKey / SecretKey   opaque OpenFHE keys (serialization only)
  *   Packer      encrypt + pack X (m x n), encode + pack W (n x k), decrypt packages
+ *   WeightPlaintexts   encoded W kept in memory by the server
+ *   evaluate_matmul    the server product with OpenFHE EvalMult / EvalAdd
  *   reference_matmul, copy_count
  *
  * Packages cross the boundary as plain dicts whose keys are the fields of
@@ -15,6 +17,7 @@
  */
 #include "he_package.hpp"
 #include "he_packer.hpp"
+#include "he_server.hpp"
 
 #include "openfhe.h"
 #include "cryptocontext-ser.h"
@@ -234,6 +237,35 @@ PYBIND11_MODULE(_hemm, m)
         }, py::arg("package"), py::arg("secret_key"),
            "Decrypt an input or result package to an int64 matrix (centered mod t).");
 
+    py::class_<WeightPlaintexts>(m, "WeightPlaintexts")
+        .def(py::init([](const HEIm2colPacker &p, const Int64Matrix &W, std::uint64_t copy_rows) {
+            std::uint64_t rows, cols;
+            auto w = flatten(W, rows, cols);
+            py::gil_scoped_release release;
+            return encode_weight_plaintexts(p, w, rows, cols, copy_rows);
+        }), py::arg("packer"), py::arg("W"), py::arg("copy_rows") = 0,
+           "Encode W (n x k) as BFV plaintexts; copy_rows = m of a copy-packed input.")
+        .def_readonly("n", &WeightPlaintexts::n)
+        .def_readonly("k", &WeightPlaintexts::k)
+        .def_readonly("copy_rows", &WeightPlaintexts::copy_rows)
+        .def_readonly("copies", &WeightPlaintexts::copies)
+        .def_property_readonly("output_groups", &WeightPlaintexts::output_groups)
+        .def_property_readonly("num_plaintexts", [](const WeightPlaintexts &w) { return w.plaintexts.size(); })
+        .def("package", [](const WeightPlaintexts &w, const HEIm2colPacker &p) {
+            return package_to_dict(pack_weight_plaintexts(p, w));
+        }, py::arg("packer"), "The plaintexts as a weight package (limb-major layout).");
+
+    m.def("evaluate_matmul", [](const HEContextHandle &c, const HEIm2colPacker &p, const py::object &inputs,
+                                const WeightPlaintexts &w) {
+        auto x = package_from_py(inputs);
+        HEPackage y;
+        {
+            py::gil_scoped_release release;
+            y = evaluate_matmul(c.cc, p, x, w);
+        }
+        return package_to_dict(std::move(y));
+    }, py::arg("context"), py::arg("packer"), py::arg("inputs"), py::arg("weights"),
+       "Result package of X W using OpenFHE EvalMult(ct, pt) and EvalAdd.");
     m.def("reference_matmul", [](const py::object &inputs, const py::object &weights) {
         auto x = package_from_py(inputs);
         auto w = package_from_py(weights);
