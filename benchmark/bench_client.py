@@ -7,11 +7,12 @@ The client holds the BFV secret key and does, for every conv layer, what the
 real (embedded) client would:
 
     im2col of the current int activation, keeping only the columns of X' that
-    meet a nonzero row of W'                              -> "im2col_s"
+    meet a nonzero row of W', one block of --batch-columns at a time -> "im2col_s"
     BFV batch encoding (MakePackedPlaintext)             -> "he_encode_s"
     encryption                                            -> "encrypt_s"
     copy of the ciphertext limbs into the package        -> "pack_s"
-    send LAYER_INPUT, server product, receive LAYER_RESULT -> "round_trip_s"
+    send the block (LAYER_INPUT part); after the last block, wait for the
+    server product and receive LAYER_RESULT               -> "round_trip_s"
     decryption                                            -> "decrypt_s"
     + bias, ReLU, max-pool, requantize (finish_layer)     -> "post_s"
 
@@ -60,8 +61,25 @@ def release_memory() -> None:
         _malloc_trim(0)
 
 
-def run_image(client, hello, plan, layers, x, config, tracker, image_index):
-    """One encrypted inference. Returns (features, per-layer records, session record)."""
+def im2col_columns(x_q, layer, columns):
+    """X'[:, columns] as a contiguous int64 NumPy matrix, without building all of X'.
+
+    Column k of X' is input channel k // (kh*kw), so only the channels the
+    requested columns touch are unfolded.
+    """
+    taps = layer["kernel_size"][0] * layer["kernel_size"][1]
+    lo, hi = int(columns[0]) // taps, int(columns[-1]) // taps + 1
+    patches = im2col(x_q[:, lo:hi], layer["kernel_size"], layer["stride"], layer["padding"],
+                     layer["dilation"])[0]                              # [M, (hi-lo)*taps]
+    return patches[:, columns - lo * taps].numpy()
+
+
+def run_image(client, hello, plan, layers, x, config, tracker, image_index, batch_columns=0):
+    """One encrypted inference. Returns (features, per-layer records, session record).
+
+    batch_columns > 0 streams each layer's X' in blocks of that many columns
+    (ClientSession.run_layer_streamed); 0 sends each layer as one package.
+    """
     rows = []
     t = client.plain_modulus
     t_start = time.perf_counter()
@@ -76,20 +94,36 @@ def run_image(client, hello, plan, layers, x, config, tracker, image_index):
         tracker.phase()
         for i, (spec, layer) in enumerate(zip(plan.layers, layers)):
             sent0, recv0 = conn.bytes_sent, conn.bytes_received
-            t0 = time.perf_counter()
-            columns = im2col(x_q, layer["kernel_size"], layer["stride"], layer["padding"],
-                             layer["dilation"])[0]                     # [M, K] int64
-            X = columns[:, layer["kept_rows"]].numpy()
-            del columns
             out_hw = output_size(x_q.shape[-2], x_q.shape[-1], layer["kernel_size"],
                                  layer["stride"], layer["padding"], layer["dilation"])
-            t1 = time.perf_counter()
-            package, timings = client.encrypt_timed(X, copy_pack=spec.copy_pack)
-            del X
-            t2 = time.perf_counter()
-            input_cts, input_bytes = package.num_objects, package.data.nbytes
-            result = session.run_layer(package)
-            del package
+            stats = {"im2col_s": 0.0, "encode_s": 0.0, "encrypt_s": 0.0, "pack_s": 0.0,
+                     "call_s": 0.0, "cts": 0, "bytes": 0, "largest_part_bytes": 0, "parts": 0}
+
+            def encrypt_columns(start, stop, x_q=x_q, layer=layer, spec=spec, stats=stats):
+                t0 = time.perf_counter()
+                X = im2col_columns(x_q, layer, layer["kept_rows"][start:stop])
+                t1 = time.perf_counter()
+                package, timings = client.encrypt_timed(X, copy_pack=spec.copy_pack)
+                del X
+                stats["im2col_s"] += t1 - t0
+                stats["call_s"] += time.perf_counter() - t1
+                for key in ("encode_s", "encrypt_s", "pack_s"):
+                    stats[key] += timings[key]
+                stats["cts"] += package.num_objects
+                stats["bytes"] += package.data.nbytes
+                stats["largest_part_bytes"] = max(stats["largest_part_bytes"], package.data.nbytes)
+                stats["parts"] += 1
+                return package
+
+            t0 = time.perf_counter()
+            if batch_columns:
+                result = session.run_layer_streamed(encrypt_columns, batch_columns)
+            else:
+                result = session.run_layer(encrypt_columns(0, spec.n))
+            input_cts, input_bytes = stats["cts"], stats["bytes"]
+            t3 = time.perf_counter()
+            t1, t2 = t0 + stats["im2col_s"], t0 + stats["im2col_s"] + stats["call_s"]
+            timings = stats
             t3 = time.perf_counter()
             Y = torch.from_numpy(client.decrypt(result))              # [M, C], centered mod t
             result_cts, result_bytes = result.num_objects, result.data.nbytes
@@ -105,6 +139,7 @@ def run_image(client, hello, plan, layers, x, config, tracker, image_index):
                 "m": spec.m, "n": spec.n, "k": spec.k, "copy_pack": spec.copy_pack,
                 "input_cts": input_cts, "result_cts": result_cts,
                 "input_package_bytes": input_bytes, "result_package_bytes": result_bytes,
+                "input_parts": stats["parts"], "largest_part_bytes": stats["largest_part_bytes"],
                 "im2col_s": t1 - t0, "he_encode_s": timings["encode_s"],
                 "encrypt_s": timings["encrypt_s"], "pack_s": timings["pack_s"],
                 "encrypt_call_s": t2 - t1, "round_trip_s": t3 - t2, "decrypt_s": t4 - t3,
@@ -136,6 +171,8 @@ def main(argv=None) -> int:
     parser.add_argument("--ring-dim", type=int, default=16384)
     parser.add_argument("--security", default="128_classic")
     parser.add_argument("--threads", type=int, default=0, help="torch threads (0 = default)")
+    parser.add_argument("--batch-columns", type=int, default=128,
+                        help="X' columns per streamed part (0: send each layer as one package)")
     args = parser.parse_args(argv)
     if args.threads:
         torch.set_num_threads(args.threads)
@@ -162,7 +199,7 @@ def main(argv=None) -> int:
     layer_rows, sessions, features = [], [], []
     for i in range(len(images)):
         feats, rows, session = run_image(client, hello, plan, layers, images[i:i + 1], config,
-                                         tracker, i)
+                                         tracker, i, args.batch_columns)
         features.append(feats)
         layer_rows += rows
         sessions.append(session)
@@ -170,7 +207,7 @@ def main(argv=None) -> int:
 
     torch.save(torch.cat(features), args.features)
     report = {
-        "pid": os.getpid(), "threads": torch.get_num_threads(),
+        "pid": os.getpid(), "threads": torch.get_num_threads(), "batch_columns": args.batch_columns,
         "keygen_s": keygen_s, "key_export_s": export_s,
         "rss_bare_bytes": RSS_BARE, "rss_start_bytes": rss_start, "rss_after_setup_bytes": rss_setup,
         "setup_peak_rss_bytes": setup_peak, "peak_rss_bytes": tracker.overall,

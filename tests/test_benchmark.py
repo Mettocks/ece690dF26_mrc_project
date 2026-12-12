@@ -71,8 +71,20 @@ def test_prepare_compacts_zero_rows(tmp_path):
     assert dense["plan"].layers[1].n == 576
 
 
+def test_im2col_columns_matches_full_im2col():
+    from benchmark.bench_client import im2col_columns
+    from src.model.im2col import im2col
+    x = torch.randint(0, 255, (1, 5, 7, 7))
+    layer = {"kernel_size": (3, 3), "stride": (1, 1), "padding": (1, 1), "dilation": (1, 1)}
+    full = im2col(x, **layer)[0]
+    for cols in ([0, 1, 2], [4, 9, 10, 30, 44], [17], list(range(45))):
+        cols = torch.tensor(cols)
+        assert (im2col_columns(x, layer, cols) == full[:, cols].numpy()).all()
+
+
 @pytest.mark.skipif(he_common._hemm is None, reason="_hemm not built")
-def test_encrypted_inference_matches_plaintext(tmp_path):
+@pytest.mark.parametrize("batch_columns", [0, 50])
+def test_encrypted_inference_matches_plaintext(tmp_path, batch_columns):
     from benchmark import bench_client, bench_server
     from benchmark.memory import PeakTracker
     from src.HEMatMul.client.hemm_client import HEMMClient
@@ -100,13 +112,16 @@ def test_encrypted_inference_matches_plaintext(tmp_path):
         thread.start()
         features, rows, session = bench_client.run_image(
             client, hello, plan, bundle["layers"], x, NetworkConfig("127.0.0.1", server.address[1]),
-            PeakTracker(), 0)
+            PeakTracker(), 0, batch_columns)
         thread.join(timeout=60)
 
     assert torch.equal(features, run_features_int(prep["encoded"], x, simulate_he=True))
     assert [r["n"] for r in rows] == [s.n for s in plan.layers]
     assert sum(r["input_cts"] for r in rows) == plan.total_input_ciphertexts(RING)
     assert all(r["encrypt_s"] > 0 and r["peak_rss_bytes"] > 0 for r in rows)
+    if batch_columns:
+        assert all(r["input_parts"] == -(-r["n"] // batch_columns) for r in rows)
+        assert max(r["largest_part_bytes"] for r in rows) < max(r["input_package_bytes"] for r in rows)
     ops = [e["op"] for e in report["events"]]
     assert ops.count("multiply") == ops.count("encode_weights") == len(plan.layers)
     assert report["peak_rss_bytes"] > 0 and session["bytes_sent"] > 0

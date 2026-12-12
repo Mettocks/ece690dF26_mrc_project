@@ -70,11 +70,12 @@ public:
 
     // ---- Client: encode/encrypt the im2col input, then pack. ----
     // X is row-major m x n with signed entries, |x| < t/2.
+    // pack_inputs makes the same ciphertexts but copies each into the package as soon as
+    // it is encrypted, so the ciphertexts and the package are never all in memory at once.
     // timings, if given, receives the wall time of each step (for benchmarks).
     std::vector<Ciphertext<DCRTPoly>> encrypt_inputs(const std::vector<std::int64_t> &X,
                                                     std::uint64_t m, std::uint64_t n,
-                                                    bool copy_pack = false,
-                                                    InputTimings *timings = nullptr) const;
+                                                    bool copy_pack = false) const;
     HEPackage pack_inputs(const std::vector<std::int64_t> &X, std::uint64_t m, std::uint64_t n,
                           bool copy_pack = false, InputTimings *timings = nullptr) const;
 

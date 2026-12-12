@@ -84,7 +84,8 @@ def run_processes(work: Path, n_images: int, args) -> tuple[dict, dict]:
                           "--port", port, "--report", str(work / "client.json"),
                           "--features", str(work / "features.pt"),
                           "--ring-dim", str(args.ring_dim), "--security", args.security,
-                          "--threads", str(args.client_threads)]
+                          "--threads", str(args.client_threads),
+                          "--batch-columns", str(args.batch_columns)]
             with open(work / "client.log", "w") as client_log:
                 code = subprocess.run(client_cmd, cwd=REPO_ROOT, env=client_env, stdout=client_log,
                                       stderr=subprocess.STDOUT, timeout=args.timeout).returncode
@@ -149,6 +150,9 @@ def summarize(prep: dict, client: dict, server: dict, check: dict, n_images: int
         "client_rss_after_setup_mib": client["rss_after_setup_bytes"] / MiB,
         "client_peak_rss_mib": client["peak_rss_bytes"] / MiB,
         "client_peak_above_imports_mib": (client["peak_rss_bytes"] - client["rss_start_bytes"]) / MiB,
+        "batch_columns": client.get("batch_columns", 0),
+        "largest_layer_input_mib": max(r["input_package_bytes"] for r in client["layers"]) / MiB,
+        "largest_part_mib": max(r["largest_part_bytes"] for r in client["layers"]) / MiB,
         "client_peak_layer": max(layer_rows, key=lambda r: r["peak_rss_bytes"])["name"]
         if client["per_layer_peaks"] else "",
         "server_peak_rss_mib": server["peak_rss_bytes"] / MiB,
@@ -222,6 +226,9 @@ def main(argv=None) -> int:
                         help="encrypt every column of X', even ones that meet an all-zero row of W'")
     parser.add_argument("--preencode", action="store_true",
                         help="server encodes all weights at handshake (start_server --preencode)")
+    parser.add_argument("--batch-columns", type=int, default=128,
+                        help="stream each layer's X' in parts of this many columns (512 KiB per "
+                             "ciphertext at N = 16384); 0 sends each layer as one package")
     parser.add_argument("--client-threads", type=int, default=0,
                         help="limit the client's torch / OpenMP threads (e.g. 4 for the ZU3's A53s)")
     parser.add_argument("--memory-budget-mib", type=float, default=1024,
