@@ -6,3 +6,4 @@ datasets
 pandas
 tqdm
 pybind11
+matplotlib
