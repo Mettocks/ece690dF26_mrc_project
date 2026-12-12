@@ -214,6 +214,22 @@ PYBIND11_MODULE(_hemm, m)
             return package_to_dict(std::move(pkg));
         }, py::arg("X"), py::arg("copy_pack") = false,
            "Encrypt the columns of X (m x n, |x| < t/2) and pack them.")
+        .def("pack_inputs_timed", [](const HEIm2colPacker &p, const Int64Matrix &X, bool copy_pack) {
+            std::uint64_t rows, cols;
+            auto x = flatten(X, rows, cols);
+            HEPackage pkg;
+            InputTimings timings;
+            {
+                py::gil_scoped_release release;
+                pkg = p.pack_inputs(x, rows, cols, copy_pack, &timings);
+            }
+            py::dict t;
+            t["encode_s"] = timings.encode_s;
+            t["encrypt_s"] = timings.encrypt_s;
+            t["pack_s"] = timings.pack_s;
+            return py::make_tuple(package_to_dict(std::move(pkg)), t);
+        }, py::arg("X"), py::arg("copy_pack") = false,
+           "pack_inputs, plus a dict of seconds spent encoding, encrypting and packing.")
         .def("pack_weights", [](const HEIm2colPacker &p, const Int64Matrix &W, std::uint64_t copy_rows) {
             std::uint64_t rows, cols;
             auto w = flatten(W, rows, cols);

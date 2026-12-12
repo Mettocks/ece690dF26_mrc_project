@@ -1,6 +1,7 @@
 #include "he_packer.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -104,8 +105,10 @@ HEPackage HEIm2colPacker::empty_package(PackageKind kind, std::uint64_t objects)
 
 std::vector<Ciphertext<DCRTPoly>> HEIm2colPacker::encrypt_inputs(const std::vector<std::int64_t> &X,
                                                                 std::uint64_t m, std::uint64_t n,
-                                                                bool copy_pack) const
+                                                                bool copy_pack,
+                                                                InputTimings *timings) const
 {
+    using clock = std::chrono::steady_clock;
     check_values(X, m, n);
     const auto N = ring_dim_;
     const auto copies = copy_pack ? copy_count(m, N) : 1;
@@ -114,26 +117,42 @@ std::vector<Ciphertext<DCRTPoly>> HEIm2colPacker::encrypt_inputs(const std::vect
     std::vector<Ciphertext<DCRTPoly>> cts;
     cts.reserve(n * chunks);
     std::vector<std::int64_t> slots(N);
+    clock::duration encode{}, encrypt{};
     for (std::uint64_t col = 0; col < n; ++col) {
         for (std::uint64_t b = 0; b < chunks; ++b) {
+            const auto t0 = clock::now();
             std::fill(slots.begin(), slots.end(), 0);
             const auto start = b * N;
             const auto rows = std::min(N, m - start);
             for (std::uint64_t s = 0; s < copies; ++s) {
                 for (std::uint64_t r = 0; r < rows; ++r) slots[s * m + r] = X[(start + r) * n + col];
             }
-            cts.push_back(cc_->Encrypt(pk_, cc_->MakePackedPlaintext(slots)));
+            auto pt = cc_->MakePackedPlaintext(slots);
+            const auto t1 = clock::now();
+            cts.push_back(cc_->Encrypt(pk_, pt));
+            encode += t1 - t0;
+            encrypt += clock::now() - t1;
         }
+    }
+    if (timings) {
+        timings->encode_s = std::chrono::duration<double>(encode).count();
+        timings->encrypt_s = std::chrono::duration<double>(encrypt).count();
     }
     return cts;
 }
 
 HEPackage HEIm2colPacker::pack_inputs(const std::vector<std::int64_t> &X, std::uint64_t m,
-                                      std::uint64_t n, bool copy_pack) const
+                                      std::uint64_t n, bool copy_pack, InputTimings *timings) const
 {
     const auto copies = copy_pack ? copy_count(m, ring_dim_) : 1;
-    return pack_ciphertexts(encrypt_inputs(X, m, n, copy_pack), PackageKind::InputCiphertexts, m, n,
-                            copies);
+    auto cts = encrypt_inputs(X, m, n, copy_pack, timings);
+    const auto t0 = std::chrono::steady_clock::now();
+    auto package = pack_ciphertexts(cts, PackageKind::InputCiphertexts, m, n, copies);
+    if (timings) {
+        timings->pack_s =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+    return package;
 }
 
 std::vector<Plaintext> HEIm2colPacker::encode_weights(const std::vector<std::int64_t> &W,
