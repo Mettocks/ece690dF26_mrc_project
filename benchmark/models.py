@@ -10,6 +10,8 @@ directory (git-ignored) with this layout:
         │   └── sens_{light,medium,heavy}/model.pt       ChanStructPruner (compacted)
         └── hepex/vgg16-cifar-100-hepex-sweep/
             └── hepex_r0.5_rows0.25.pt                   PrunePermutePackPruner (masked)
+        └── hunter/cifar100_v1/
+            └── {rows_10,rows_25,rows_40,joint_25_10_50}/model.pt   HunterPruner
 
 Point the benchmark somewhere else with ``--models-root`` or the
 ``MODELS_ROOT`` environment variable.
@@ -29,7 +31,7 @@ DEFAULT_MODELS_ROOT = REPO_ROOT / "models"
 class ModelEntry:
     name: str          # short label used in results
     path: str          # checkpoint, relative to the models root
-    method: str        # "dense", "chan_struct" or "hepex"
+    method: str        # "dense", "chan_struct", "hepex" or "hunter"
     description: str
 
 
@@ -45,6 +47,14 @@ MODELS = (
     ModelEntry("hepex_r0.5_rows0.25",
                "pruned/hepex/vgg16-cifar-100-hepex-sweep/hepex_r0.5_rows0.25.pt",
                "hepex", "HE-PEx (prune, permute, pack, expand), ratio 0.5, row ratio 0.25"),
+    ModelEntry("hunter_rows_10", "pruned/hunter/cifar100_v1/rows_10/model.pt",
+               "hunter", "Hunter pruning, 0.10 internal (row) pruning per conv layer, first layer skipped"),
+    ModelEntry("hunter_rows_25", "pruned/hunter/cifar100_v1/rows_25/model.pt",
+               "hunter", "Hunter pruning, 0.25 internal (row) pruning per conv layer, first layer skipped"),
+    ModelEntry("hunter_rows_40", "pruned/hunter/cifar100_v1/rows_40/model.pt",
+               "hunter", "Hunter pruning, 0.40 internal (row) pruning per conv layer, first layer skipped"),
+    ModelEntry("hunter_joint_25_10_50", "pruned/hunter/cifar100_v1/joint_25_10_50/model.pt",
+               "hunter", "Hunter pruning, 0.25 internal + 0.10 external + 0.50 diagonal, first layer skipped"),
 )
 
 
