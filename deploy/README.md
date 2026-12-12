@@ -11,8 +11,6 @@ On the board it needs only Python 3, NumPy and the project's compiled `_hemm` mo
 | `numpy_ops.py` | board | the plaintext steps, matching `src.model.quantize` bit for bit |
 | `model_format.py` | both | the client folder: `manifest.json` plus `.npy` files |
 | `compare.py` | dev machine | runs the torch and NumPy clients on one export and compares their outputs and peak RSS |
-| `board/Dockerfile.arm64` | x86 + Docker | cross-builds OpenFHE and `_hemm` for aarch64 |
-| `board/stage.sh` | dev machine | collects the files the board needs into one folder |
 
 ## 1. Export (GPU machine)
 
@@ -61,34 +59,8 @@ The board will differ in two ways. Encryption will be several times slower on th
 
 ## Board setup (PYNQ image)
 
-1. **Check the image.** On the board, run `lsb_release -rs`, `python3 --version` and `free -m`. PYNQ reserves a CMA region for the FPGA out of the 4 GB, so `free` shows what's actually left.
-2. **Cross-build OpenFHE and `_hemm` for arm64** on the x86 machine. Compiling on the A53s takes hours and can run out of RAM. Set `UBUNTU` to the board's release, so the container's Python minor version matches the board's:
+`benchmark/run_benchmark.py` is unchanged and still the way to benchmark everything on one machine. On the board, only `deploy/client.py` runs, against a server on the GPU machine:
 
-   ```sh
-   docker run --privileged --rm tonistiigi/binfmt --install arm64     # once
-   docker buildx build --platform linux/arm64 -f deploy/board/Dockerfile.arm64 \
-       --build-arg UBUNTU=22.04 --output type=local,dest=build/arm64 .
-   ```
-
-   This writes `build/arm64/opt/openfhe/lib/` and `build/arm64/hemm/_hemm.cpython-3XX-aarch64-linux-gnu.so`. `_hemm` has an rpath to `/opt/openfhe/lib`, so copy the libraries to that same path on the board (`sudo rsync -a build/arm64/opt/openfhe/ xilinx@board:/opt/openfhe/`, or set `LD_LIBRARY_PATH`). If you have to build on the board instead, add a swapfile and use `-j2`.
-3. **Stage the files** and copy them across:
-
-   ```sh
-   deploy/board/stage.sh build/board build/arm64/hemm/_hemm*.so runs/deploy/chan_sens_heavy runs/deploy/baseline_fp32
-   rsync -a build/board/ xilinx@<board>:~/mrc/
-   ```
-
-   This copies only the torch-free sources (`src/protocol`, `src/network`, the HE client and package code, `deploy/`, `benchmark/memory.py`), the module, and each export's `client/`, `images.npy` and `reference.npz`.
-4. **Use a venv on top of PYNQ's Python**, so PYNQ's own environment stays intact: `python3 -m venv --system-site-packages ~/mrc-venv`. PYNQ already ships NumPy. If it doesn't, `pip install numpy` in the venv, which has aarch64 wheels.
-5. **Measure it the same way:**
-
-   ```sh
-   cd ~/mrc
-   /usr/bin/time -v ~/mrc-venv/bin/python -m deploy.client --model models/chan_sens_heavy/client ... 2> time.txt
-   grep "Maximum resident" time.txt
-   systemd-run --user --scope -p MemoryMax=1G ~/mrc-venv/bin/python -m deploy.client ...   # enforce the cap
-   ```
-
-   Set `OMP_NUM_THREADS=4` to use all four A53 cores for encryption.
-
-`board/Dockerfile.arm64` has not been run yet: there was no Docker daemon or arm64 emulation where it was written. Treat it as a starting point. The x86 build of the same steps (OpenFHE v1.6.1 and then the `_hemm` CMake project) was done and tested.
+1. Clone the repo on the board and build OpenFHE and `_hemm` there as in `src/HEMatMul/README.md`. The A53s are slow, so expect this to take a while, and add a swapfile if the build runs out of memory. Use a venv with `--system-site-packages` so PYNQ's own Python stays intact. The client needs only NumPy, not torch.
+2. Copy an export's `client/`, `images.npy` and `reference.npz` over, and run the command in step 2 above.
+3. For the peak, use `/usr/bin/time -v` (Maximum resident set size), and `systemd-run --user --scope -p MemoryMax=1G ...` to enforce the cap. Check `free -m` first, because PYNQ reserves memory for the FPGA.
