@@ -308,12 +308,15 @@ def evaluate_baseline(log: RunLog, pruner, val_loader, input_shape=(1, 3, 224, 2
 
 def run_sweep(log: RunLog, experiments: dict, make_pruner, configure, train_loader, val_loader,
               finetune: FinetuneConfig, arch: str = "vgg16", seed: int = 0,
-              input_shape=(1, 3, 224, 224), progress: bool = True):
+              input_shape=(1, 3, 224, 224), progress: bool = True, extra_metrics=None):
     """Prune, evaluate, fine-tune, evaluate and save each experiment.
 
     experiments: {name: spec} where spec is a JSON-able dict.
     make_pruner(): a fresh pruner wrapping the (unchanged) baseline model.
     configure(pruner, spec): apply one spec, e.g. set the pruning ratios.
+    extra_metrics(pruner, model) -> dict: optional extra columns for each row
+    (e.g. HE ciphertext counts), computed after fine-tuning; also saved in the
+    checkpoint's metadata.
     Finished experiments (row in results.json and model.pt on disk) are skipped,
     so an interrupted sweep can be resumed by running the cell again.
     """
@@ -346,10 +349,13 @@ def run_sweep(log: RunLog, experiments: dict, make_pruner, configure, train_load
                "pruned_top1": pruned["top1"], "pruned_top5": pruned["top5"],
                "pruned_loss": pruned["loss"],
                "top1_change_pp": final["top1"] - log.baseline["top1"],
-               "history": history, "minutes": round((time.time() - start) / 60, 2)}
+               "history": history}
+        extra = extra_metrics(pruner, model) if extra_metrics is not None else {}
+        row.update(extra)
+        row["minutes"] = round((time.time() - start) / 60, 2)
         save_pruned(log.dir / name / "model.pt", model, arch=arch,
                     pruner=type(pruner).__name__, spec=spec, ratios=ratios,
-                    finetune=asdict(finetune), metrics=final, pruned_metrics=pruned)
+                    finetune=asdict(finetune), metrics=final, pruned_metrics=pruned, **extra)
         log.add(row)
         print(f"[{name}] saved to {log.dir / name / 'model.pt'} "
               f"({row['minutes']} min)", flush=True)

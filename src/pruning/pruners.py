@@ -292,8 +292,51 @@ class ChanStructPruner(Pruner):
                     self.conv_layers(), self.conv_layers(pruned), self._ratios)]
 
 
+class MaskedPruner(Pruner):
+    """A pruner that zeroes weights in place and keeps every layer's shape.
+
+    Subclasses fill ``self.masks`` (conv name -> (C_out, C_in*kh*kw) bool, the
+    transpose of the im2col W' nonzero pattern) in ``prune()``. The masks are
+    held fixed during ``finetune``: gradients of pruned weights are zeroed, so
+    SGD (with momentum and weight decay) leaves them at exactly zero and the
+    ciphertext counts do not change with training.
+    """
+
+    def __init__(self, model: nn.Module):
+        super().__init__(model)
+        self.masks: dict[str, torch.Tensor] = {}
+        self._hooks = []
+
+    @torch.no_grad()
+    def apply_masks(self):
+        for name, conv in self.conv_layers(self._require_pruned()):
+            conv.weight.mul_(self.masks[name].view_as(conv.weight).to(conv.weight.dtype))
+
+    def _remove_hooks(self):
+        for handle in self._hooks:
+            handle.remove()
+        self._hooks = []
+
+    def _install_hooks(self):
+        """Zero the gradient of pruned weights, so SGD (with momentum and weight
+        decay) leaves them at exactly zero."""
+        self._remove_hooks()
+        for name, conv in self.conv_layers(self._require_pruned()):
+            mask = self.masks[name].view_as(conv.weight).to(conv.weight.dtype)
+            self._hooks.append(conv.weight.register_hook(lambda g, m=mask: g * m))
+
+    def finetune(self, *args, **kwargs) -> list[dict]:
+        self._install_hooks()
+        try:
+            return super().finetune(*args, **kwargs)
+        finally:
+            self._remove_hooks()
+            self.apply_masks()
+
+
+
 # Based on HE-PEx: https://arxiv.org/pdf/2207.03384
-class PrunePermutePackPruner(Pruner):
+class PrunePermutePackPruner(MaskedPruner):
     """HE-PEx (prune, permute, pack, expand) for the im2col packing in src/HEMatMul.
 
     HE-PEx prunes weights, permutes channels so the zeros cluster into whole
@@ -348,10 +391,8 @@ class PrunePermutePackPruner(Pruner):
         n = len(self.conv_layers())
         self._ratios = [0.0] * n
         self._row_ratios = [0.0] * n
-        self.masks: dict[str, torch.Tensor] = {}
         self.permutations: dict[str, torch.Tensor] = {}
         self.stage_costs: dict[str, list[dict]] = {}
-        self._hooks = []
         if ratios is not None or row_ratios is not None:
             self.set_pruning_ratios(ratios if ratios is not None else [0.0] * n, row_ratios)
 
@@ -579,34 +620,6 @@ class PrunePermutePackPruner(Pruner):
         self.apply_masks()
         return self.pruned_model
 
-    # ---- Masks during training -----------------------------------------------
-
-    @torch.no_grad()
-    def apply_masks(self):
-        for name, conv in self.conv_layers(self._require_pruned()):
-            conv.weight.mul_(self.masks[name].view_as(conv.weight).to(conv.weight.dtype))
-
-    def _remove_hooks(self):
-        for handle in self._hooks:
-            handle.remove()
-        self._hooks = []
-
-    def _install_hooks(self):
-        """Zero the gradient of pruned weights, so SGD (with momentum and weight
-        decay) leaves them at exactly zero."""
-        self._remove_hooks()
-        for name, conv in self.conv_layers(self._require_pruned()):
-            mask = self.masks[name].view_as(conv.weight).to(conv.weight.dtype)
-            self._hooks.append(conv.weight.register_hook(lambda g, m=mask: g * m))
-
-    def finetune(self, *args, **kwargs) -> list[dict]:
-        self._install_hooks()
-        try:
-            return super().finetune(*args, **kwargs)
-        finally:
-            self._remove_hooks()
-            self.apply_masks()
-
     # ---- Reporting -------------------------------------------------------------
 
     def summary(self) -> list[dict]:
@@ -621,17 +634,265 @@ class PrunePermutePackPruner(Pruner):
         return {stage: totals(costs) for stage, costs in self.stage_costs.items()}
 
 
-# Based on Hunter: https://dl.acm.org/doi/10.1145/3488932.3517401
-class HEStructuredPruner(Pruner):
-    def __init__(self, model):
+
+
+class _LimitedLoader:
+    """Iterate at most ``batches`` batches of ``loader`` per pass (None = all)."""
+
+    def __init__(self, loader, batches: int | None):
+        self.loader, self.batches = loader, batches
+
+    def __iter__(self):
+        import itertools
+        return itertools.islice(iter(self.loader), self.batches)
+
+    def __len__(self):
+        n = len(self.loader)
+        return n if self.batches is None else min(n, self.batches)
+
+
+# Based on Hunter (Cai et al., AsiaCCS 2022): https://dl.acm.org/doi/10.1145/3488932.3517401
+class HunterPruner(MaskedPruner):
+    """Hunter's HE-friendly structured pruning, adapted to the im2col packing in src/HEMatMul.
+
+    Hunter prunes groups of weights whose joint removal deletes a whole HE
+    operation, instead of single weights. It was designed for GAZELLE's
+    packing, where its three structures each remove one rotation (Perm):
+
+    ===============  ======================================  ==========================================
+    Hunter           GAZELLE meaning                         Here (Ye et al. im2col, he_cost.py)
+    ===============  ======================================  ==========================================
+    internal         same kernel position of every diagonal  row k of W' (one kernel tap of one input
+                     kernel applied to one input ciphertext  channel, across all filters): one **client
+                     (one Perm of the input ciphertext)      input ciphertext** per chunk
+    external         every off-diagonal kernel that makes    one output group of ``copies`` filters (a
+                     one convolved ciphertext (one Perm of   column block of W'): one result ciphertext
+                     that ciphertext)                        and all of its ct x pt multiplications
+    weight diagonal  the diagonal in one plaintext vector    one tile (row k x one output group): one
+                     of an FC layer (one Perm)               plaintext and one ct x pt multiplication
+    ===============  ======================================  ==========================================
+
+    The packer here has no rotations, so the structures are mapped by the
+    operation they remove on the same object (input ciphertext, output
+    ciphertext, plaintext). "weight diagonal" is applied to the convs: the FC
+    layers stay on the client in this project, so there is nothing to prune
+    there for HE.
+
+    Hunter prunes "jointly and progressively": internal structures first, then
+    external ones, then weight diagonals, each over ``steps`` stages with
+    fine-tuning between stages and the prune list rebuilt from the
+    fine-tuned weights ("first prune, fine-tune, adjust the prune list"). The
+    paper does not say how structures are ranked, so this uses the Ln
+    magnitude of the weights each structure still holds (``norm``); structures
+    already pruned stay pruned.
+
+    Ratios are per conv (forward order) and are the fraction of that layer's
+    rows / output groups / tiles that are gone at the end, counting ones that
+    an earlier phase already removed. At least one row, group and tile is kept
+    per layer. With ``copies == 1`` (the first four convs at 224 px) a group is
+    one filter and a tile is one weight.
+
+    The pruned model has the original shapes with zeros; ``self.masks`` holds
+    the (C_out, C_in*kh*kw) keep-masks, held fixed during ``finetune``.
+    ``stage_costs`` holds he_cost.layer_cost rows after each phase.
+    """
+
+    PHASES = ("internal", "external", "diagonal")
+    STAGES = ("dense",) + PHASES
+
+    def __init__(self, model: nn.Module, internal: list[float] | None = None,
+                 external: list[float] | None = None, diagonal: list[float] | None = None,
+                 input_shape=None, ring_dim: int | None = None, copy_pack: bool = True,
+                 steps: int = 1, norm: int = 1):
         super().__init__(model)
+        from src.pruning import he_cost
+        self.input_shape = he_cost.INPUT_SHAPE if input_shape is None else tuple(input_shape)
+        self.ring_dim = he_cost.RING_DIM if ring_dim is None else ring_dim
+        self.copy_pack = copy_pack
+        self.norm = norm
+        self.steps = 1
+        self.set_steps(steps)
+        n = len(self.conv_layers())
+        self._ratios = {phase: [0.0] * n for phase in self.PHASES}
+        self.stage_costs: dict[str, list[dict]] = {}
+        self.stage_history: list[dict] = []
+        self._stage_finetune = None
+        if internal is not None or external is not None or diagonal is not None:
+            self.set_pruning_ratios(internal, external, diagonal)
 
-    # def set_pruning_ratios(self, ratios: list[float]):
-    #     pass
+    # ---- Settings ---------------------------------------------------------------
 
-    # def get_pruning_ratios(self) -> list[float]:
-    #     pass
+    def set_steps(self, steps: int):
+        if steps < 1:
+            raise ValueError("steps must be at least 1")
+        self.steps = int(steps)
 
-    @torch.no_grad()
-    def prune(self):
-        raise NotImplementedError
+    def set_pruning_ratios(self, internal: list[float] | None = None,
+                           external: list[float] | None = None,
+                           diagonal: list[float] | None = None):
+        """Per conv (forward order) ratios of rows, output groups and tiles removed."""
+        n = len(self.conv_layers())
+        new = {}
+        for phase, values in zip(self.PHASES, (internal, external, diagonal)):
+            values = [0.0] * n if values is None else values
+            if len(values) != n:
+                raise ValueError(f"Expected {n} {phase} ratios (one per conv), got {len(values)}")
+            if any(not 0 <= r < 1 for r in values):
+                raise ValueError(f"{phase} ratios must be in [0, 1)")
+            new[phase] = [float(r) for r in values]
+        for name, conv in self.conv_layers():
+            if conv.groups != 1:
+                raise ValueError(f"{name}: grouped convolutions are not supported")
+        self._ratios = new
+
+    def set_uniform_ratio(self, internal: float, external: float = 0.0, diagonal: float = 0.0,
+                          skip_first: bool = False):
+        """Same ratios for every conv; optionally leave the first conv alone."""
+        n = len(self.conv_layers())
+        lists = [[r] * n for r in (internal, external, diagonal)]
+        if skip_first:
+            for values in lists:
+                values[0] = 0.0
+        self.set_pruning_ratios(*lists)
+
+    def get_pruning_ratios(self) -> list[float]:
+        """The internal (client-ciphertext) ratios; see get_all_ratios for the rest."""
+        return list(self._ratios["internal"])
+
+    def get_all_ratios(self) -> dict[str, list[float]]:
+        return {phase: list(values) for phase, values in self._ratios.items()}
+
+    def set_stage_finetune(self, train_loader, epochs: int = 1, max_batches: int | None = None,
+                           lr: float = 1e-3, momentum: float = 0.9, weight_decay: float = 1e-4,
+                           accumulation_steps: int = 1, progress: bool = False):
+        """Fine-tuning between progressive stages (None loader = no fine-tuning).
+
+        It runs after every stage except the last one; fine-tune the final
+        model with ``finetune`` as usual. ``max_batches`` caps each epoch.
+        """
+        if train_loader is None:
+            self._stage_finetune = None
+            return
+        self._stage_finetune = {
+            "loader": _LimitedLoader(train_loader, max_batches),
+            "kwargs": {"epochs": epochs, "lr": lr, "momentum": momentum,
+                       "weight_decay": weight_decay, "accumulation_steps": accumulation_steps,
+                       "progress": progress}}
+
+    # ---- Structures ---------------------------------------------------------------
+
+    def _score(self, weight: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        return weight.detach().abs().pow(self.norm) * mask
+
+    @staticmethod
+    def _padded(x: torch.Tensor, copies: int) -> torch.Tensor:
+        """(C, K) -> (G, copies, K), zero-padded in the last group."""
+        c, k = x.shape
+        groups = -(-c // copies)
+        out = x.new_zeros((groups * copies, k))
+        out[:c] = x
+        return out.view(groups, copies, k)
+
+    def prune_rows(self, mask, weight, copies: int, ratio: float) -> torch.Tensor:
+        """Internal structures: drop the weakest rows of W' (client ciphertexts)."""
+        k = mask.shape[1]
+        alive = mask.any(dim=0)
+        extra = min(round(ratio * k), k - 1) - int((~alive).sum())
+        if extra <= 0:
+            return mask
+        score = self._score(weight, mask).sum(dim=0)
+        score[~alive] = float("inf")
+        mask = mask.clone()
+        mask[:, score.argsort(stable=True)[:extra]] = False
+        return mask
+
+    def prune_groups(self, mask, weight, copies: int, ratio: float) -> torch.Tensor:
+        """External structures: drop the weakest output groups (result ciphertexts)."""
+        c = mask.shape[0]
+        groups = -(-c // copies)
+        alive = self._padded(mask, copies).flatten(1).any(dim=1)
+        extra = min(round(ratio * groups), groups - 1) - int((~alive).sum())
+        if extra <= 0:
+            return mask
+        score = self._padded(self._score(weight, mask), copies).flatten(1).sum(dim=1)
+        score[~alive] = float("inf")
+        drop = torch.zeros(groups, dtype=torch.bool, device=mask.device)
+        drop[score.argsort(stable=True)[:extra]] = True
+        return mask & ~drop.repeat_interleave(copies)[:c, None]
+
+    def prune_tiles(self, mask, weight, copies: int, ratio: float) -> torch.Tensor:
+        """Weight diagonals: drop the weakest tiles (plaintexts / ct x pt mults)."""
+        c = mask.shape[0]
+        alive = self._padded(mask, copies).any(dim=1)            # (G, K)
+        total = alive.numel()
+        extra = min(round(ratio * total), total - 1) - int((~alive).sum())
+        if extra <= 0:
+            return mask
+        score = self._padded(self._score(weight, mask), copies).sum(dim=1).flatten()
+        score[~alive.flatten()] = float("inf")
+        drop = torch.zeros(total, dtype=torch.bool, device=mask.device)
+        drop[score.argsort(stable=True)[:extra]] = True
+        return mask & ~drop.view_as(alive).repeat_interleave(copies, 0)[:c]
+
+    # ---- Driver -------------------------------------------------------------------
+
+    def prune(self) -> nn.Module:
+        from src.pruning.he_cost import conv_packings, layer_cost
+        self._remove_hooks()
+        pruned = copy.deepcopy(self.model).eval()
+        packings = {p.name: p for p in conv_packings(pruned, self.input_shape, self.ring_dim,
+                                                       self.copy_pack)}
+        convs = dict(self.conv_layers(pruned))
+        names = list(convs)
+        self.pruned_model = pruned
+        self.masks = {n: torch.ones((convs[n].out_channels, packings[n].k), dtype=torch.bool,
+                                    device=convs[n].weight.device) for n in names}
+        self.stage_costs = {}
+        self.stage_history = []
+
+        def record(stage):
+            self.stage_costs[stage] = [layer_cost(self.masks[n], packings[n]) for n in names]
+
+        record("dense")
+        prune_fn = {"internal": self.prune_rows, "external": self.prune_groups,
+                    "diagonal": self.prune_tiles}
+        active = [p for p in self.PHASES if any(self._ratios[p])]
+        for phase in self.PHASES:
+            ratios = dict(zip(names, self._ratios[phase]))
+            if phase in active:
+                for step in range(1, self.steps + 1):
+                    with torch.no_grad():
+                        for n in names:
+                            if ratios[n] == 0:
+                                continue
+                            weight = convs[n].weight.detach().reshape(convs[n].out_channels, -1)
+                            self.masks[n] = prune_fn[phase](
+                                self.masks[n], weight, packings[n].copies,
+                                ratios[n] * step / self.steps)
+                        self.apply_masks()
+                    last = phase == active[-1] and step == self.steps
+                    if self._stage_finetune is not None and not last:
+                        history = self.finetune(self._stage_finetune["loader"],
+                                                **self._stage_finetune["kwargs"])
+                        self.stage_history.append({"phase": phase, "step": step,
+                                                   "train": history[-1]["train"]})
+            record(phase)
+        self.pruned_model = pruned.eval()
+        return self.pruned_model
+
+    # ---- Reporting -------------------------------------------------------------------
+
+    def summary(self) -> list[dict]:
+        """he_cost.layer_cost rows of the final pruned model, with the ratios."""
+        self._require_pruned()
+        return [{**cost, **{f"{p}_ratio": self._ratios[p][i] for p in self.PHASES}}
+                for i, cost in enumerate(self.stage_costs[self.PHASES[-1]])]
+
+    def stage_totals(self) -> dict[str, dict]:
+        """he_cost.totals after each phase (dense, internal, external, diagonal)."""
+        from src.pruning.he_cost import totals
+        return {stage: totals(costs) for stage, costs in self.stage_costs.items()}
+
+
+# The name of the earlier placeholder for this pruner.
+HEStructuredPruner = HunterPruner
