@@ -10,6 +10,12 @@
       ...   one round trip per layer in the plan, in order ...
       DONE                             ->
 
+A layer's input can also be streamed as several LAYER_INPUT parts, each
+holding a contiguous block of X' columns ({"layer", "col_start", "last"});
+the server copies them into one package and computes once the last part has
+arrived. The client then only ever holds one part, so its memory no longer
+grows with the layer's width (ClientSession.run_layer_streamed).
+
 Either side may send ERROR instead of its next message and then close; the
 other side raises RemoteError. The server checks every package against the
 plan and the HELLO parameters before calling the compute function, so a
@@ -63,8 +69,8 @@ class Hello:
         return cls(asdict(client.params), tuple(client.moduli), keys)
 
 
-def package_message(kind: MessageType, layer: int, package: HEPackage) -> Message:
-    return Message(kind, {"layer": layer}, {PACKAGE: package_buffers(package)})
+def package_message(kind: MessageType, layer: int, package: HEPackage, **meta) -> Message:
+    return Message(kind, {"layer": layer, **meta}, {PACKAGE: package_buffers(package)})
 
 
 def check_package(package: HEPackage, hello: Hello, spec: LayerSpec, kind: PackageKind) -> None:
@@ -87,6 +93,50 @@ def check_package(package: HEPackage, hello: Hello, spec: LayerSpec, kind: Packa
         need(package.matrix_cols == spec.k, f"matrix has {package.matrix_cols} cols, plan says k = {spec.k}")
         need(package.num_objects == spec.result_ciphertexts(N),
              f"{package.num_objects} ciphertexts, plan says {spec.result_ciphertexts(N)}")
+
+
+def check_part(package: HEPackage, hello: Hello, spec: LayerSpec, col_start: int) -> None:
+    """Raise ProtocolError unless ``package`` holds X' columns [col_start, col_start + cols) of ``spec``."""
+    def need(ok, what):
+        if not ok:
+            raise ProtocolError(f"layer {spec.index} ({spec.name}), part at column {col_start}: {what}")
+    N = package.ring_dim
+    cols = package.matrix_cols
+    need(package.kind == PackageKind.INPUT_CIPHERTEXTS, f"expected an input package, got {package.kind.name}")
+    need(N == hello.ring_dim, f"ring dimension {N}, expected {hello.ring_dim}")
+    need(package.plain_modulus == hello.plain_modulus, "plaintext modulus differs from HELLO")
+    need(tuple(int(q) for q in package.moduli) == tuple(hello.moduli), "RNS moduli differ from HELLO")
+    need(package.matrix_rows == spec.m, f"matrix has {package.matrix_rows} rows, plan says m = {spec.m}")
+    need(cols >= 1 and 0 <= col_start and col_start + cols <= spec.n,
+         f"columns [{col_start}, {col_start + cols}) are outside n = {spec.n}")
+    need(package.copies == spec.copies(N), f"{package.copies} copies, plan says {spec.copies(N)}")
+    need(package.num_objects == cols * spec.chunks(N),
+         f"{package.num_objects} ciphertexts for {cols} columns, expected {cols * spec.chunks(N)}")
+
+
+def assemble_parts(first: HEPackage, spec: LayerSpec, parts) -> HEPackage:
+    """Copy streamed parts (packages of consecutive column blocks) into one input package.
+
+    ``parts`` yields (col_start, package) in order, starting with ``first`` at
+    column 0. The full payload is allocated once and each part is copied in, so
+    a part can be freed as soon as it has been read.
+    """
+    import numpy as np
+    chunks = first.chunks_per_column
+    data = np.empty((first.num_limbs, spec.n * chunks, 2, first.ring_dim), dtype=np.uint64)
+    filled = 0
+    for col_start, part in parts:
+        if col_start != filled:
+            raise ProtocolError(f"layer {spec.index}: part starts at column {col_start}, "
+                                f"expected {filled}")
+        data[:, col_start * chunks:(col_start + part.matrix_cols) * chunks] = part.data
+        filled += part.matrix_cols
+    if filled != spec.n:
+        raise ProtocolError(f"layer {spec.index}: parts cover {filled} of {spec.n} columns")
+    return HEPackage(PackageKind.INPUT_CIPHERTEXTS, first.ring_dim, first.num_limbs,
+                     spec.n * chunks, 2, first.axis_width_bits, spec.m, spec.n, chunks,
+                     first.copies, first.plain_modulus,
+                     np.asarray(first.moduli, dtype=np.uint64), data)
 
 
 def _package_of(message: Message, layer: int) -> HEPackage:
@@ -133,6 +183,37 @@ class ClientSession:
         spec = self.plan.layers[layer]
         check_package(package, self.hello, spec, PackageKind.INPUT_CIPHERTEXTS)
         send(self.conn, package_message(MessageType.LAYER_INPUT, layer, package))
+        result = _package_of(receive(self.conn).expect(MessageType.LAYER_RESULT), layer)
+        check_package(result, self.hello, spec, PackageKind.RESULT_CIPHERTEXTS)
+        self._next_layer += 1
+        return result
+
+    def run_layer_streamed(self, encrypt_columns, batch_columns: int) -> HEPackage:
+        """Like run_layer, but encrypt and send X' in blocks of ``batch_columns`` columns.
+
+        ``encrypt_columns(start, stop)`` returns the input package for columns
+        [start, stop) of the next layer's X' (e.g. ``client.encrypt(X[:, start:stop])``).
+        Only one block is alive at a time, so the client's memory is bounded by
+        the batch size instead of the layer's width.
+        """
+        if self.plan is None:
+            raise ProtocolError("call start() first")
+        layer = self._next_layer
+        if layer >= self.plan.num_matmuls:
+            raise ProtocolError(f"the plan has only {self.plan.num_matmuls} layers")
+        if batch_columns < 1:
+            raise ValueError("batch_columns must be at least 1")
+        spec = self.plan.layers[layer]
+        for start in range(0, spec.n, batch_columns):
+            stop = min(start + batch_columns, spec.n)
+            package = encrypt_columns(start, stop)
+            check_part(package, self.hello, spec, start)
+            if package.matrix_cols != stop - start:
+                raise ProtocolError(f"encrypt_columns({start}, {stop}) returned "
+                                    f"{package.matrix_cols} columns")
+            send(self.conn, package_message(MessageType.LAYER_INPUT, layer, package,
+                                            col_start=start, last=stop == spec.n))
+            del package
         result = _package_of(receive(self.conn).expect(MessageType.LAYER_RESULT), layer)
         check_package(result, self.hello, spec, PackageKind.RESULT_CIPHERTEXTS)
         self._next_layer += 1
@@ -198,7 +279,12 @@ class ServerSession:
             if msg.type == MessageType.DONE:   # client stopped early
                 return spec.index
             try:
-                package = _package_of(msg.expect(MessageType.LAYER_INPUT), spec.index)
+                msg.expect(MessageType.LAYER_INPUT)
+                if "col_start" in msg.meta:
+                    package = self._receive_parts(msg, spec)
+                else:
+                    package = _package_of(msg, spec.index)
+                del msg
                 check_package(package, self.hello, spec, PackageKind.INPUT_CIPHERTEXTS)
                 result = compute(spec, package, self)
                 if not isinstance(result, HEPackage):
@@ -212,6 +298,31 @@ class ServerSession:
             send(self.conn, package_message(MessageType.LAYER_RESULT, spec.index, result))
         receive(self.conn).expect(MessageType.DONE)
         return self.plan.num_matmuls
+
+    def _receive_parts(self, first: Message, spec: LayerSpec) -> HEPackage:
+        parts = _parts(self.conn, self.hello, spec, first)
+        col_start, package = next(parts)
+        if col_start != 0:
+            raise ProtocolError(f"layer {spec.index}: first part starts at column {col_start}")
+
+        def all_parts():
+            yield col_start, package
+            yield from parts
+        return assemble_parts(package, spec, all_parts())
+
+
+def _parts(conn, hello: Hello, spec: LayerSpec, first: Message):
+    """Yield (col_start, package) for a streamed layer input, starting with ``first``."""
+    msg = first
+    while True:
+        package = _package_of(msg, spec.index)
+        col_start, last = int(msg.meta["col_start"]), bool(msg.meta.get("last"))
+        check_part(package, hello, spec, col_start)
+        del msg
+        yield col_start, package
+        if last:
+            return
+        msg = receive(conn).expect(MessageType.LAYER_INPUT)
 
 
 def result_package(inputs: HEPackage, spec: LayerSpec, data) -> HEPackage:

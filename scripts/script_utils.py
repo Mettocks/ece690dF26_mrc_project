@@ -35,7 +35,7 @@ from src.model.im2col import matrix_shape  # noqa: E402
 from src.model.model import DEFAULT_WEIGHTS, conv_layers  # noqa: E402
 from src.pruning.checkpoint import save_pruned  # noqa: E402
 
-RUNS_ROOT = Path(os.environ.get("PRUNED_RUNS_DIR", REPO_ROOT / "runs" / "pruned"))
+RUNS_ROOT = Path(os.environ.get("PRUNED_RUNS_DIR", REPO_ROOT / "models" / "pruned"))
 
 
 # ---- Environment --------------------------------------------------------------

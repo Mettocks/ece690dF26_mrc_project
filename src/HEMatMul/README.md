@@ -10,7 +10,6 @@ $$
 y_{i, j} = \sum_{l=1}^{n} a_{i,l}b_{l,j}
 $$
 
-In another way of thinking, this can be 
 
 #### Side note: why MatMul matters in the context of CNNs
 Convolution layers in a neural network can be converted into a matrix multiplication. This is done through an algorithm commonly known as 'im2col' (and also 'im2row', although usually this is refered to im2col as well). The conversion from layer parameters and inputs to their respective matricies are described in further detail in 'src/model' directory, but it is briefly covered here.

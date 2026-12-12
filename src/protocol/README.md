@@ -26,7 +26,7 @@ Either side can send `ERROR` instead of its next message and close. The other si
 
 - **HELLO** carries the `HEParams` (ring dimension, $t$, depth, ...) as JSON and the RNS moduli OpenFHE chose. Every package must match them. It also carries the serialized context and public key as opaque blobs (`Hello.from_client(client, key_dir)` attaches the files `HEMMClient.export_public` writes), which the server needs to encode its weights. It never carries the secret key.
 - **PLAN** tells the server how many matmuls are coming and, for each, its name, kind (`conv` / `linear`), $m \times n$ by $n \times k$ shape, activation shapes and whether the input is copy packed. From that and $N$, `LayerSpec` gives the expected ciphertext counts: inputs $n \lceil m/N \rceil$, results $\lceil k / \text{copies} \rceil \lceil m/N \rceil$.
-- **LAYER_INPUT / LAYER_RESULT** carry `{"layer": i}` and one package.
+- **LAYER_INPUT / LAYER_RESULT** carry `{"layer": i}` and one package. A layer's input may instead be streamed as several LAYER_INPUT parts, each a package of a contiguous block of X' columns with `{"layer": i, "col_start": c, "last": bool}`. The server checks each part, copies it into one input package and computes after the last part (`ClientSession.run_layer_streamed(encrypt_columns, batch_columns)`). The client then holds only one part at a time.
 
 For unpruned VGG16 at $N = 16384$ (`plan_from_model(load_vgg16(), ring_dim=16384)`), the plan has 13 matmuls and 35,244 input ciphertexts in total; layers 4 to 12 use copy packing.
 

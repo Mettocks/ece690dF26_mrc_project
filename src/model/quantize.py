@@ -371,17 +371,27 @@ def run_features_int(encoded, x: torch.Tensor, simulate_he: bool = True, stats: 
             s["values"] += acc.numel()
         if simulate_he:
             acc = centered_mod(acc, t)
-        v = acc
-        if layer["relu"]:
-            v = v.clamp(min=0)
-        if layer["pool"] is not None:
-            v = _maxpool(layer, v.double()).long()                # max_pool2d has no int64 CPU kernel
-        if i + 1 < len(layers):
-            if not layer["relu"]:
-                raise NotImplementedError("requantize expects a ReLU before the next conv")
-            x_q = requantize(layer, v)
-        else:
-            return v.double() * layer["output_scale"].to(v.device, torch.float64).view(1, -1, 1, 1)
+        x_q = finish_layer(layer, acc, last=i + 1 == len(layers))
+    return x_q
+
+
+def finish_layer(layer, acc: torch.Tensor, last: bool) -> torch.Tensor:
+    """What the client does after a conv: ReLU, max-pool, then requantize (or dequantize).
+
+    acc is the layer's integer accumulator X'_q W'_q + b_q as [N, C, H, W]
+    (after BFV decryption, centered mod t). Returns the next layer's int64
+    input, or for the last layer the float64 features output.
+    """
+    v = acc
+    if layer["relu"]:
+        v = v.clamp(min=0)
+    if layer["pool"] is not None:
+        v = _maxpool(layer, v.double()).long()                    # max_pool2d has no int64 CPU kernel
+    if last:
+        return v.double() * layer["output_scale"].to(v.device, torch.float64).view(1, -1, 1, 1)
+    if not layer["relu"]:
+        raise NotImplementedError("requantize expects a ReLU before the next conv")
+    return requantize(layer, v)
 
 
 @torch.no_grad()
