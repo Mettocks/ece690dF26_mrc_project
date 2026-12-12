@@ -202,3 +202,62 @@ def test_plan_from_model():
         ("0", "conv", 64, 27, 8), ("3", "conv", 16, 72, 4), ("5", "linear", 1, 64, 10)]
     assert [l.copy_pack for l in plan.layers] == [False, True, True]
     assert plan.layers[1].input_shape == (1, 8, 4, 4)
+
+
+def column_block(package, start, stop):
+    """Columns [start, stop) of an input package, as their own package."""
+    ch = package.chunks_per_column
+    return HEPackage(package.kind, N, package.num_limbs, (stop - start) * ch, 2,
+                     package.axis_width_bits, package.matrix_rows, stop - start, ch,
+                     package.copies, package.plain_modulus, package.moduli,
+                     np.ascontiguousarray(package.data[:, start * ch:stop * ch]))
+
+
+@pytest.mark.parametrize("batch", [1, 2, 4, 100])
+def test_streamed_layers_equal_whole_packages(batch):
+    """Streaming X' in column blocks gives the server the same package as sending it whole."""
+    seen, received = [], []
+
+    def record(spec, package, session):
+        received.append(package)
+        return matmul(spec, package, session)
+
+    address, thread, outcome = serve_in_thread(record, seen)
+    with connect(NetworkConfig(*address, timeout=10)) as conn:
+        session = ClientSession(conn)
+        session.start(HELLO, PLAN)
+        for spec in PLAN.layers:
+            x = inputs_for(spec, seed=spec.index)
+            calls = []
+
+            def encrypt_columns(start, stop, x=x):
+                calls.append((start, stop))
+                return column_block(x, start, stop)
+
+            y = session.run_layer_streamed(encrypt_columns, batch)
+            assert calls == [(s, min(s + batch, spec.n)) for s in range(0, spec.n, batch)]
+            assert np.array_equal(y.data, reference_matmul(x, weights_for(spec)))
+            got = received[-1]
+            assert (got.matrix_cols, got.num_objects, got.copies) == (spec.n, x.num_objects, x.copies)
+            assert np.array_equal(got.data, x.data)
+        session.finish()
+    thread.join(10)
+    assert "error" not in outcome and outcome["served"] == 3
+
+
+def test_streamed_parts_out_of_order_are_rejected():
+    seen = []
+    address, thread, outcome = serve_in_thread(matmul, seen)
+    spec = PLAN.layers[0]
+    x = inputs_for(spec)
+    with connect(NetworkConfig(*address, timeout=10)) as conn:
+        session = ClientSession(conn)
+        session.start(HELLO, PLAN)
+        send(conn, Message(MessageType.LAYER_INPUT, {"layer": 0, "col_start": 0, "last": False},
+                           {"package": package_buffers(column_block(x, 0, 1))}))
+        send(conn, Message(MessageType.LAYER_INPUT, {"layer": 0, "col_start": 2, "last": True},
+                           {"package": package_buffers(column_block(x, 2, 3))}))
+        with pytest.raises(RemoteError, match="expected 1"):
+            receive(conn).expect(MessageType.LAYER_RESULT)
+    thread.join(10)
+    assert isinstance(outcome["error"], ProtocolError)

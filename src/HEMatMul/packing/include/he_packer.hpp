@@ -48,6 +48,15 @@ struct ContextConfig {
 // BFV-RNS context with PKE and LEVELEDSHE enabled.
 CryptoContext<DCRTPoly> make_bfv_context(const ContextConfig &config = ContextConfig());
 
+// Seconds spent in each step of pack_inputs: building the slot vectors and
+// batch-encoding them (MakePackedPlaintext), encrypting them, and copying the
+// ciphertext limbs into the package.
+struct InputTimings {
+    double encode_s = 0;
+    double encrypt_s = 0;
+    double pack_s = 0;
+};
+
 class HEIm2colPacker {
 public:
     // cc must be a BFV-RNS context with batching; pk is the client's public key.
@@ -61,11 +70,14 @@ public:
 
     // ---- Client: encode/encrypt the im2col input, then pack. ----
     // X is row-major m x n with signed entries, |x| < t/2.
+    // pack_inputs makes the same ciphertexts but copies each into the package as soon as
+    // it is encrypted, so the ciphertexts and the package are never all in memory at once.
+    // timings, if given, receives the wall time of each step (for benchmarks).
     std::vector<Ciphertext<DCRTPoly>> encrypt_inputs(const std::vector<std::int64_t> &X,
                                                     std::uint64_t m, std::uint64_t n,
                                                     bool copy_pack = false) const;
     HEPackage pack_inputs(const std::vector<std::int64_t> &X, std::uint64_t m, std::uint64_t n,
-                          bool copy_pack = false) const;
+                          bool copy_pack = false, InputTimings *timings = nullptr) const;
 
     // ---- Server side weights. ----
     // W is row-major n x k. copy_rows = m of the matching input when that input is

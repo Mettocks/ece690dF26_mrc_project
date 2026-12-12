@@ -305,3 +305,6 @@ __marimo__/
 # Local training datasets and baseline artifacts
 /data/
 /runs/
+
+# Model checkpoints (too large for git); see benchmark/README.md
+/models/

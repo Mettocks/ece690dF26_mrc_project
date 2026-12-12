@@ -1,6 +1,7 @@
 #include "he_packer.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -129,11 +130,52 @@ std::vector<Ciphertext<DCRTPoly>> HEIm2colPacker::encrypt_inputs(const std::vect
 }
 
 HEPackage HEIm2colPacker::pack_inputs(const std::vector<std::int64_t> &X, std::uint64_t m,
-                                      std::uint64_t n, bool copy_pack) const
+                                      std::uint64_t n, bool copy_pack, InputTimings *timings) const
 {
-    const auto copies = copy_pack ? copy_count(m, ring_dim_) : 1;
-    return pack_ciphertexts(encrypt_inputs(X, m, n, copy_pack), PackageKind::InputCiphertexts, m, n,
-                            copies);
+    // Same ciphertexts as encrypt_inputs + pack_ciphertexts, but each one is copied into
+    // the package as soon as it is made and then freed, so the client never holds the
+    // OpenFHE ciphertexts and the package at the same time (about half the peak memory).
+    using clock = std::chrono::steady_clock;
+    check_values(X, m, n);
+    const auto N = ring_dim_;
+    const auto copies = copy_pack ? copy_count(m, N) : 1;
+    const auto chunks = ceil_div(m, N);
+
+    HEPackage p = empty_package(PackageKind::InputCiphertexts, n * chunks);
+    p.matrix_rows = m;
+    p.matrix_cols = n;
+    p.chunks_per_column = chunks;
+    p.copies = copies;
+    std::vector<std::int64_t> slots(N);
+    clock::duration encode{}, encrypt{}, pack{};
+    for (std::uint64_t col = 0; col < n; ++col) {
+        for (std::uint64_t b = 0; b < chunks; ++b) {
+            const auto t0 = clock::now();
+            std::fill(slots.begin(), slots.end(), 0);
+            const auto start = b * N;
+            const auto rows = std::min(N, m - start);
+            for (std::uint64_t s = 0; s < copies; ++s) {
+                for (std::uint64_t r = 0; r < rows; ++r) slots[s * m + r] = X[(start + r) * n + col];
+            }
+            auto pt = cc_->MakePackedPlaintext(slots);
+            const auto t1 = clock::now();
+            auto ct = cc_->Encrypt(pk_, pt);
+            const auto t2 = clock::now();
+            const auto &elems = ct->GetElements();
+            require(elems.size() == 2, "only two-component ciphertexts can be packed");
+            for (std::uint64_t c = 0; c < 2; ++c) store_poly(elems[c], p, col * chunks + b, c);
+            encode += t1 - t0;
+            encrypt += t2 - t1;
+            pack += clock::now() - t2;
+        }
+    }
+    p.validate();
+    if (timings) {
+        timings->encode_s = std::chrono::duration<double>(encode).count();
+        timings->encrypt_s = std::chrono::duration<double>(encrypt).count();
+        timings->pack_s = std::chrono::duration<double>(pack).count();
+    }
+    return p;
 }
 
 std::vector<Plaintext> HEIm2colPacker::encode_weights(const std::vector<std::int64_t> &W,

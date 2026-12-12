@@ -118,6 +118,16 @@ class HEMMClient:
             save_package(package, path)
         return package
 
+    def encrypt_timed(self, X, copy_pack: bool = False) -> tuple[HEPackage, dict]:
+        """encrypt, plus the seconds spent in each native step.
+
+        Returns (package, {"encode_s", "encrypt_s", "pack_s"}): batch encoding
+        (MakePackedPlaintext), encryption, and copying the ciphertext limbs
+        into the package. For benchmarks (benchmark/).
+        """
+        fields, timings = self._packer.pack_inputs_timed(self._as_matrix(X), copy_pack)
+        return package_from_native(fields), dict(timings)
+
     def decrypt(self, package) -> np.ndarray:
         """Decrypt an input or result package (or a path to one) to an int64 matrix.
 
