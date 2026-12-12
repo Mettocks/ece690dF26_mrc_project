@@ -34,6 +34,7 @@ which trades memory for latency.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import logging
@@ -142,9 +143,13 @@ class InferenceServer:
     same store_weights / remove_weights / multiply / plaintext_bytes methods).
     """
 
-    def __init__(self, model: ServerModel, preencode: bool = False, backend_factory=hemm_from_hello):
+    def __init__(self, model: ServerModel, preencode: bool = False, backend_factory=hemm_from_hello,
+                 max_weight_bytes: int | None = None):
         self.model = model
         self.preencode = preencode
+        # Without preencode, a layer whose weight plaintexts would exceed this many
+        # bytes is multiplied in blocks of W' rows (see _compute_blocked).
+        self.max_weight_bytes = max_weight_bytes
         self.backend_factory = backend_factory
         self._backend = None
         self._backend_key = None
@@ -192,8 +197,55 @@ class InferenceServer:
             self._store(self._backend, spec)
             self._stored.add(key)
 
+    def rows_per_block(self, spec: LayerSpec) -> int:
+        """W' rows encoded at a time for this layer (spec.n = all of them)."""
+        if self.preencode or not self.max_weight_bytes:
+            return spec.n
+        per_row = self._backend.plaintext_bytes(1, spec.k, copy_rows(spec))
+        return max(1, min(spec.n, self.max_weight_bytes // per_row))
+
+    def _compute_blocked(self, spec: LayerSpec, package, rows: int):
+        """Y = X'W' as a sum over blocks of W' rows, encoding one block at a time.
+
+        Block b multiplies the input ciphertexts of X' columns [j0, j1) by the
+        plaintexts of W' rows [j0, j1). The block results are added limbwise
+        mod q, which is exactly OpenFHE's EvalAdd in evaluation form, so the
+        result is word for word what one full multiply gives, with weight
+        memory bounded by max_weight_bytes.
+        """
+        backend = self._backend
+        W = self.model.layers[spec.name].W
+        chunks = package.chunks_per_column
+        q = np.asarray(package.moduli, dtype=np.uint64).reshape(-1, 1, 1, 1)
+        total = None
+        t0 = time.perf_counter()
+        for j0 in range(0, spec.n, rows):
+            j1 = min(j0 + rows, spec.n)
+            name = f"{spec.name}#{j0}"
+            backend.store_weights(name, W[j0:j1], copy_rows(spec))
+            part = dataclasses.replace(
+                package, num_objects=(j1 - j0) * chunks, matrix_cols=j1 - j0,
+                data=np.ascontiguousarray(package.data[:, j0 * chunks:j1 * chunks]))
+            result = backend.multiply(name, part)
+            backend.remove_weights(name)
+            del part
+            if total is None:
+                total = result
+            else:
+                acc = total.data + result.data                  # < 2 * q < 2**64
+                acc -= np.where(acc >= q, q, np.uint64(0))
+                total = dataclasses.replace(total, data=acc)
+        log.info("  layer %2d %-12s m=%-6d n=%-5d k=%-4d %5d ct in -> %4d ct out  %.2fs "
+                 "(%d blocks of %d W' rows)", spec.index, spec.name, spec.m, spec.n, spec.k,
+                 package.num_objects, total.num_objects, time.perf_counter() - t0,
+                 -(-spec.n // rows), rows)
+        return total
+
     def compute(self, spec: LayerSpec, package, session: ServerSession):
         backend = self._backend
+        rows = self.rows_per_block(spec)
+        if rows < spec.n:
+            return self._compute_blocked(spec, package, rows)
         self._ensure_stored(spec)
         t0 = time.perf_counter()
         result = backend.multiply(spec.name, package)
@@ -249,6 +301,9 @@ def main(argv=None) -> int:
     parser.add_argument("--preencode", action="store_true",
                         help="encode all weight plaintexts at handshake and keep them "
                              "(needs memory for every layer at once)")
+    parser.add_argument("--max-weight-gib", type=float, default=0,
+                        help="encode at most this much of a layer's weight plaintexts at a time "
+                             "(multiply in blocks of W' rows; 0 = whole layer)")
     parser.add_argument("-v", "--verbose", action="store_true")
     add_network_args(parser)
     args = parser.parse_args(argv)
@@ -257,7 +312,8 @@ def main(argv=None) -> int:
 
     model = ServerModel.load(args.model)
     log.info("model %s: %d conv layers, t = %d", model.label, len(model.layers), model.plain_modulus)
-    inference_server = InferenceServer(model, preencode=args.preencode)
+    inference_server = InferenceServer(model, preencode=args.preencode,
+                                       max_weight_bytes=int(args.max_weight_gib * 2**30) or None)
     try:
         with Server(config_from_args(args)) as server:
             return run(server, inference_server, once=args.once)

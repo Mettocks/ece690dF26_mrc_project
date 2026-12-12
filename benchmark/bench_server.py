@@ -54,7 +54,9 @@ class TimedBackend:
         self.inner, self.events, self.state = inner, events, state
 
     def _record(self, op, name, seconds, **extra):
-        self.events.append({"inference": self.state["inference"], "op": op, "layer": name,
+        # Blocked layers store their row blocks as "<layer>#<first row>".
+        self.events.append({"inference": self.state["inference"], "op": op,
+                            "layer": name.split("#")[0],
                             "seconds": seconds, **extra})
 
     def store_weights(self, name, W, copy_rows=0):
@@ -92,7 +94,7 @@ def load_server_model(path):
 
 
 def serve(model, server: Server, inferences: int, preencode: bool = False,
-          backend_factory=None) -> dict:
+          backend_factory=None, max_weight_bytes: int | None = None) -> dict:
     """Serve ``inferences`` sessions; return the timing report."""
     start_server = _start_server_module()
     events, state = [], {"inference": 0}
@@ -106,7 +108,8 @@ def serve(model, server: Server, inferences: int, preencode: bool = False,
         return backend
 
     inference_server = start_server.InferenceServer(model, preencode=preencode,
-                                                    backend_factory=factory)
+                                                    backend_factory=factory,
+                                                    max_weight_bytes=max_weight_bytes)
     sessions = []
     for i in range(inferences):
         state["inference"] = i
@@ -130,6 +133,8 @@ def main(argv=None) -> int:
     parser.add_argument("--port-file", required=True)
     parser.add_argument("--report", required=True)
     parser.add_argument("--preencode", action="store_true")
+    parser.add_argument("--max-weight-gib", type=float, default=0,
+                        help="weight plaintexts encoded at a time per layer (0 = whole layer)")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
@@ -140,7 +145,9 @@ def main(argv=None) -> int:
         tmp = Path(args.port_file + ".tmp")
         tmp.write_text(str(server.address[1]))
         tmp.rename(args.port_file)                     # atomic: the driver never sees half a number
-        report = serve(model, server, args.inferences, args.preencode)
+        report = serve(model, server, args.inferences, args.preencode,
+                       max_weight_bytes=int(args.max_weight_gib * 2**30) or None)
+    report["max_weight_gib"] = args.max_weight_gib
     Path(args.report).write_text(json.dumps(report, indent=2))
     return 0
 

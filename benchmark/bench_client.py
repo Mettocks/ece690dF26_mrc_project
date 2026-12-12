@@ -7,7 +7,7 @@ The client holds the BFV secret key and does, for every conv layer, what the
 real (embedded) client would:
 
     im2col of the current int activation, keeping only the columns of X' that
-    meet a nonzero row of W', one block of --batch-columns at a time -> "im2col_s"
+    meet a nonzero row of W', one block of about --batch-cts ciphertexts at a time -> "im2col_s"
     BFV batch encoding (MakePackedPlaintext)             -> "he_encode_s"
     encryption                                            -> "encrypt_s"
     copy of the ciphertext limbs into the package        -> "pack_s"
@@ -74,11 +74,12 @@ def im2col_columns(x_q, layer, columns):
     return patches[:, columns - lo * taps].numpy()
 
 
-def run_image(client, hello, plan, layers, x, config, tracker, image_index, batch_columns=0):
+def run_image(client, hello, plan, layers, x, config, tracker, image_index, batch_cts=0):
     """One encrypted inference. Returns (features, per-layer records, session record).
 
-    batch_columns > 0 streams each layer's X' in blocks of that many columns
-    (ClientSession.run_layer_streamed); 0 sends each layer as one package.
+    batch_cts > 0 streams each layer's X' in blocks of about that many
+    ciphertexts (batch_cts // chunks columns, at least one;
+    ClientSession.run_layer_streamed); 0 sends each layer as one package.
     """
     rows = []
     t = client.plain_modulus
@@ -116,8 +117,9 @@ def run_image(client, hello, plan, layers, x, config, tracker, image_index, batc
                 return package
 
             t0 = time.perf_counter()
-            if batch_columns:
-                result = session.run_layer_streamed(encrypt_columns, batch_columns)
+            if batch_cts:
+                columns = max(1, batch_cts // spec.chunks(client.ring_dim))
+                result = session.run_layer_streamed(encrypt_columns, columns)
             else:
                 result = session.run_layer(encrypt_columns(0, spec.n))
             input_cts, input_bytes = stats["cts"], stats["bytes"]
@@ -171,8 +173,8 @@ def main(argv=None) -> int:
     parser.add_argument("--ring-dim", type=int, default=16384)
     parser.add_argument("--security", default="128_classic")
     parser.add_argument("--threads", type=int, default=0, help="torch threads (0 = default)")
-    parser.add_argument("--batch-columns", type=int, default=128,
-                        help="X' columns per streamed part (0: send each layer as one package)")
+    parser.add_argument("--batch-cts", type=int, default=128,
+                        help="ciphertexts per streamed part (0: send each layer as one package)")
     args = parser.parse_args(argv)
     if args.threads:
         torch.set_num_threads(args.threads)
@@ -199,7 +201,7 @@ def main(argv=None) -> int:
     layer_rows, sessions, features = [], [], []
     for i in range(len(images)):
         feats, rows, session = run_image(client, hello, plan, layers, images[i:i + 1], config,
-                                         tracker, i, args.batch_columns)
+                                         tracker, i, args.batch_cts)
         features.append(feats)
         layer_rows += rows
         sessions.append(session)
@@ -207,7 +209,7 @@ def main(argv=None) -> int:
 
     torch.save(torch.cat(features), args.features)
     report = {
-        "pid": os.getpid(), "threads": torch.get_num_threads(), "batch_columns": args.batch_columns,
+        "pid": os.getpid(), "threads": torch.get_num_threads(), "batch_cts": args.batch_cts,
         "keygen_s": keygen_s, "key_export_s": export_s,
         "rss_bare_bytes": RSS_BARE, "rss_start_bytes": rss_start, "rss_after_setup_bytes": rss_setup,
         "setup_peak_rss_bytes": setup_peak, "peak_rss_bytes": tracker.overall,

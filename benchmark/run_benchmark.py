@@ -71,6 +71,7 @@ def run_processes(work: Path, n_images: int, args) -> tuple[dict, dict]:
                   "--report", str(work / "server.json"), "-v"]
     if args.preencode:
         server_cmd.append("--preencode")
+    server_cmd += ["--max-weight-gib", str(args.server_weight_gib)]
     client_env = dict(env)
     if args.client_threads:
         client_env["OMP_NUM_THREADS"] = str(args.client_threads)
@@ -85,7 +86,7 @@ def run_processes(work: Path, n_images: int, args) -> tuple[dict, dict]:
                           "--features", str(work / "features.pt"),
                           "--ring-dim", str(args.ring_dim), "--security", args.security,
                           "--threads", str(args.client_threads),
-                          "--batch-columns", str(args.batch_columns)]
+                          "--batch-cts", str(args.batch_cts)]
             with open(work / "client.log", "w") as client_log:
                 code = subprocess.run(client_cmd, cwd=REPO_ROOT, env=client_env, stdout=client_log,
                                       stderr=subprocess.STDOUT, timeout=args.timeout).returncode
@@ -150,7 +151,7 @@ def summarize(prep: dict, client: dict, server: dict, check: dict, n_images: int
         "client_rss_after_setup_mib": client["rss_after_setup_bytes"] / MiB,
         "client_peak_rss_mib": client["peak_rss_bytes"] / MiB,
         "client_peak_above_imports_mib": (client["peak_rss_bytes"] - client["rss_start_bytes"]) / MiB,
-        "batch_columns": client.get("batch_columns", 0),
+        "batch_cts": client.get("batch_cts", 0),
         "largest_layer_input_mib": max(r["input_package_bytes"] for r in client["layers"]) / MiB,
         "largest_part_mib": max(r["largest_part_bytes"] for r in client["layers"]) / MiB,
         "client_peak_layer": max(layer_rows, key=lambda r: r["peak_rss_bytes"])["name"]
@@ -226,9 +227,12 @@ def main(argv=None) -> int:
                         help="encrypt every column of X', even ones that meet an all-zero row of W'")
     parser.add_argument("--preencode", action="store_true",
                         help="server encodes all weights at handshake (start_server --preencode)")
-    parser.add_argument("--batch-columns", type=int, default=128,
-                        help="stream each layer's X' in parts of this many columns (512 KiB per "
-                             "ciphertext at N = 16384); 0 sends each layer as one package")
+    parser.add_argument("--batch-cts", type=int, default=128,
+                        help="stream each layer's input in parts of about this many ciphertexts "
+                             "(512 KiB each at N = 16384); 0 sends each layer as one package")
+    parser.add_argument("--server-weight-gib", type=float, default=2,
+                        help="server encodes at most this much of a layer's weight plaintexts at "
+                             "a time (blocks of W' rows; 0 = whole layer, as start_server.py)")
     parser.add_argument("--client-threads", type=int, default=0,
                         help="limit the client's torch / OpenMP threads (e.g. 4 for the ZU3's A53s)")
     parser.add_argument("--memory-budget-mib", type=float, default=1024,

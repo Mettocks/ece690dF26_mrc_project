@@ -83,8 +83,9 @@ def test_im2col_columns_matches_full_im2col():
 
 
 @pytest.mark.skipif(he_common._hemm is None, reason="_hemm not built")
-@pytest.mark.parametrize("batch_columns", [0, 50])
-def test_encrypted_inference_matches_plaintext(tmp_path, batch_columns):
+@pytest.mark.parametrize("batch_cts,max_weight_bytes", [(0, None), (50, 2_000_000)])
+def test_encrypted_inference_matches_plaintext(tmp_path, batch_cts, max_weight_bytes):
+    """Whole packages, and streamed inputs with the server multiplying in W' row blocks."""
     from benchmark import bench_client, bench_server
     from benchmark.memory import PeakTracker
     from src.HEMatMul.client.hemm_client import HEMMClient
@@ -107,21 +108,25 @@ def test_encrypted_inference_matches_plaintext(tmp_path, batch_columns):
 
     with Server(NetworkConfig("127.0.0.1", 0)) as server:
         report = {}
-        thread = threading.Thread(target=lambda: report.update(bench_server.serve(server_model,
-                                                                                  server, 1)))
+        thread = threading.Thread(target=lambda: report.update(bench_server.serve(
+            server_model, server, 1, max_weight_bytes=max_weight_bytes)))
         thread.start()
         features, rows, session = bench_client.run_image(
             client, hello, plan, bundle["layers"], x, NetworkConfig("127.0.0.1", server.address[1]),
-            PeakTracker(), 0, batch_columns)
+            PeakTracker(), 0, batch_cts)
         thread.join(timeout=60)
 
     assert torch.equal(features, run_features_int(prep["encoded"], x, simulate_he=True))
     assert [r["n"] for r in rows] == [s.n for s in plan.layers]
     assert sum(r["input_cts"] for r in rows) == plan.total_input_ciphertexts(RING)
     assert all(r["encrypt_s"] > 0 and r["peak_rss_bytes"] > 0 for r in rows)
-    if batch_columns:
-        assert all(r["input_parts"] == -(-r["n"] // batch_columns) for r in rows)
+    if batch_cts:                                       # m <= N here, so one ciphertext per column
+        assert all(r["input_parts"] == -(-r["n"] // batch_cts) for r in rows)
         assert max(r["largest_part_bytes"] for r in rows) < max(r["input_package_bytes"] for r in rows)
     ops = [e["op"] for e in report["events"]]
-    assert ops.count("multiply") == ops.count("encode_weights") == len(plan.layers)
+    assert ops.count("multiply") == ops.count("encode_weights")
+    if max_weight_bytes:
+        assert ops.count("multiply") > len(plan.layers)          # some layers were blocked
+    else:
+        assert ops.count("multiply") == len(plan.layers)
     assert report["peak_rss_bytes"] > 0 and session["bytes_sent"] > 0
