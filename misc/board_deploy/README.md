@@ -29,7 +29,7 @@ What the board needs, and where it comes from:
 
 ## Steps
 
-All commands run from this folder on the build PC: `cd misc/board_deploy`.
+All commands run from this folder on the build PC: `cd misc/board_deploy`. Running it through a symlink works too: the repo is found with `git rev-parse` (or set `REPO_DIR`).
 
 **0. Check the board.**
 

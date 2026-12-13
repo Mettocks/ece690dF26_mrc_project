@@ -14,13 +14,20 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="$(cd "$HERE/../.." && pwd)"
 # shellcheck source=config.env
 source "$HERE/config.env"
 if [[ -f "$HERE/config.local.env" ]]; then
     # shellcheck disable=SC1091
     source "$HERE/config.local.env"
 fi
+# The repo checkout: REPO_DIR if set, else the git checkout this folder is in.
+REPO="${REPO_DIR:-$(git -C "$HERE" rev-parse --show-toplevel 2>/dev/null || true)}"
+if [[ -z "$REPO" || ! -d "$REPO/src/HEMatMul/bindings" ]]; then
+    printf '\033[1;31merror:\033[0m cannot find the repo (looked at "%s").\n' "$REPO" >&2
+    printf 'Run this script from misc/board_deploy inside your clone, or set REPO_DIR=/path/to/ece690dF26_mrc_project.\n' >&2
+    exit 1
+fi
+REPO="$(cd "$REPO" && pwd)"
 OUT_DIR="${OUT_DIR:-$HERE/out}"
 NATIVE_DIR="$OUT_DIR/native-arm64"
 BUNDLE_DIR="$OUT_DIR/mrc_board"
@@ -33,9 +40,10 @@ warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 # One SSH connection for the whole command, so a password is asked for once.
+# The socket lives in /tmp under a hash (%C): unix socket paths are limited to ~104 bytes.
 ssh_opts() {
     mkdir -p "$OUT_DIR"
-    printf '%s\n' -o ControlMaster=auto -o "ControlPath=$OUT_DIR/.ssh-%r@%h:%p" -o ControlPersist=120 \
+    printf '%s\n' -o ControlMaster=auto -o "ControlPath=/tmp/mrc-ssh-%C" -o ControlPersist=120 \
         -o ConnectTimeout=10 "${SSH_EXTRA[@]}"
 }
 board_ssh() { local o; mapfile -t o < <(ssh_opts); ssh "${o[@]}" "$BOARD" "$@"; }
@@ -98,7 +106,7 @@ cmd_build() {
     "${DOCKER_CMD[@]}" buildx version >/dev/null 2>&1 || die "docker buildx is missing (install docker-buildx-plugin)"
     ensure_emulation
     log "building OpenFHE $OPENFHE_VERSION + _hemm for $PLATFORM on $BASE_IMAGE"
-    log "the first build compiles OpenFHE under QEMU: expect 30-90 min; later builds reuse the cache"
+    log "repo: $REPO. The first build compiles OpenFHE under QEMU (about 20 min on 4 cores); later builds reuse the cache"
     local tmp="$OUT_DIR/.native-tmp" ca="$OUT_DIR/.extra-ca" extra=() v
     rm -rf "$tmp" "$ca"; mkdir -p "$OUT_DIR" "$ca"
     if [[ -n "$EXTRA_CA_CERT" ]]; then
