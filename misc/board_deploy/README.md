@@ -145,6 +145,8 @@ scp -r zzgpu:<repo>/runs/board_server/<that run> out/server-reports
 python3 board/board_bench.py summarize out/board-results/bench-<timestamp> --server-reports out/server-reports
 ```
 
+`scripts/benchmark_results.ipynb` reads a summarized board run as is. Set `RUN_DIRS` to the run folder, `BASELINE` to your dense model's folder name, and a separate `OUT_DIR`. Summarize with `--server-reports` first, because the latency and memory figures need the server columns. `method` (the notebook's colors) is guessed from the model name and checkpoint path (chan, hepex, hunter, baseline, uniform); fix any with `--method vgg2_40_uniform=chan_struct`. For runs made before this version, add `--models-dir <export folder>` so it can find each model's plan and `export.json`. `input_package_bytes` and `result_package_bytes` in `layers.csv` are the bytes each layer sent and received, which is the packages plus a few small protocol frames.
+
 Server reports are matched to the board's images by model and order. That's why each run needs its own `--report-dir`. If the counts don't match, the server columns are left out for that model and a warning names it.
 
 ## Settings

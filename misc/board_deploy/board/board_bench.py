@@ -108,6 +108,11 @@ def run(args) -> int:
         n = len(np.load(images, mmap_mode="r")) if not args.images else args.images
         manifest = json.loads((model / "client" / "manifest.json").read_text())
         (work / "server_model.txt").write_text(str(manifest["plan"].get("model") or name) + "\n")
+        # What summarize needs from the export, so the run folder stands on its own.
+        (work / "plan.json").write_text(json.dumps(
+            {"plan": manifest["plan"], "ring_dim": manifest.get("metadata", {}).get("ring_dim")}) + "\n")
+        if (model / "export.json").exists():
+            (work / "export.json").write_text((model / "export.json").read_text())
         labels = labels_for(model, n)
         if labels is not None:
             (work / "labels.json").write_text(json.dumps(labels) + "\n")
@@ -160,12 +165,62 @@ def labels_for(model_dir: Path, n: int):
         return None
 
 
-def summarize_dir(out: Path, server_root: Path | None, quiet: bool = False) -> int:
+METHOD_KEYWORDS = (("hepex", "hepex"), ("hunter", "hunter"), ("chan", "chan_struct"),
+                   ("baseline", "dense"), ("dense", "dense"), ("fp32", "dense"), ("uniform", "uniform"))
+
+
+def model_dirs(extra) -> list[Path]:
+    """Where to look for an export's client/manifest.json and export.json (older run folders)."""
+    here = Path(__file__).resolve().parent
+    return [Path(d) for d in extra] + [ROOT / "models", here.parent / "out" / "mrc_board" / "models"]
+
+
+def export_info(work: Path, name: str, dirs: list[Path]) -> tuple[dict | None, dict, int]:
+    """(plan dict, export.json dict, ring_dim) from the run folder, else from an export/bundle folder."""
+    plan, export, ring = None, {}, 0
+    if (work / "plan.json").exists():
+        d = json.loads((work / "plan.json").read_text())
+        plan, ring = d["plan"], int(d.get("ring_dim") or 0)
+    if (work / "export.json").exists():
+        export = json.loads((work / "export.json").read_text())
+    for d in dirs:
+        if plan is not None and export:
+            break
+        if plan is None and (d / name / "client" / "manifest.json").exists():
+            m = json.loads((d / name / "client" / "manifest.json").read_text())
+            plan, ring = m["plan"], int(m.get("metadata", {}).get("ring_dim") or 0)
+        if not export and (d / name / "export.json").exists():
+            export = json.loads((d / name / "export.json").read_text())
+    return plan, export, ring or int(export.get("ring_dim") or 16384)
+
+
+def layer_result_cts(layer: dict, ring_dim: int) -> int:
+    """src.protocol.plan.LayerSpec.result_ciphertexts, without importing the repo (stdlib only)."""
+    m, k = int(layer["m"]), int(layer["k"])
+    copies = ring_dim // m if layer.get("copy_pack") and 0 < m <= ring_dim // 2 else 1
+    return -(-k // copies) * -(-m // ring_dim)
+
+
+def guess_method(name: str, export: dict, methods: dict) -> str:
+    if name in methods:
+        return methods[name]
+    text = f"{name} {export.get('name', '')} {export.get('checkpoint', '')}".lower()
+    return next((m for key, m in METHOD_KEYWORDS if key in text), "other")
+
+
+def summarize_dir(out: Path, server_root: Path | None, quiet: bool = False, dirs=(), methods=None) -> int:
     summary, all_layers = [], []
+    dirs, methods = model_dirs(dirs), methods or {}
     for work in sorted(p for p in out.iterdir() if (p / "client.json").exists()):
         name = work.name
         client = json.loads((work / "client.json").read_text())
         n = len(client["images"])
+        plan, export, ring_dim = export_info(work, name, dirs)
+        result_cts = {}
+        if plan is not None:
+            result_cts = {layer["name"]: layer_result_cts(layer, ring_dim) for layer in plan["layers"]}
+        elif not quiet:
+            print(f"{name}: no plan found (give --models-dir); result_cts left out", file=sys.stderr)
         # The server files its reports under the model name in the plan (the export's --name).
         label = (work / "server_model.txt").read_text().strip() if (work / "server_model.txt").exists() else name
         servers = load_server_reports(server_root, label) or load_server_reports(server_root, name)
@@ -189,7 +244,12 @@ def summarize_dir(out: Path, server_root: Path | None, quiet: bool = False) -> i
                    "im2col_encrypt_s": r["im2col_encrypt_s"], "decrypt_post_s": r["decrypt_post_s"],
                    "client_wait_s": wait, "layer_s": r["layer_s"],
                    "upload_mib": r["bytes_sent"] / MiB, "download_mib": r["bytes_received"] / MiB,
+                   # What went over the wire for this layer: the packages plus a few small frames.
+                   "input_package_bytes": r["bytes_sent"], "result_package_bytes": r["bytes_received"],
+                   "largest_part_bytes": r["bytes_sent"] / max(r["parts"], 1),
                    "peak_rss_mib": r.get("peak_rss_bytes", 0) / MiB}
+            if r["name"] in result_cts:
+                row["result_cts"] = result_cts[r["name"]]
             if servers:
                 st = server_layer.get((r["image"], r["name"]), {"encode_weights": 0.0, "multiply": 0.0})
                 row.update(server_encode_weights_s=st["encode_weights"], server_multiply_s=st["multiply"],
@@ -202,8 +262,12 @@ def summarize_dir(out: Path, server_root: Path | None, quiet: bool = False) -> i
 
         check = client.get("check", {})
         preds, labels = client.get("predictions"), labels_for(work, n)
-        s = {"model": name, "images": n,
+        counts = export.get("counts", {})
+        s = {"model": name, "method": guess_method(name, export, methods), "images": n,
+             "ring_dim": ring_dim,
+             **{k: counts[k] for k in ("he_cost_ct_pt_mults", "conv_params", "conv_nonzero") if k in counts},
              "input_cts_sent": sum(r["input_cts"] for r in rows) // n,
+             "result_cts_received": (sum(r.get("result_cts", 0) for r in rows) // n) if result_cts else None,
              "client_encode_encrypt_s": per_image("im2col_encrypt_s"),
              "client_decrypt_post_s": per_image("decrypt_post_s"),
              "client_wait_s": per_image("client_wait_s"),
@@ -220,11 +284,16 @@ def summarize_dir(out: Path, server_root: Path | None, quiet: bool = False) -> i
              "head_peak_rss_mib": (client.get("head_peak_rss_bytes") or 0) / MiB,
              "batch_cts": client.get("batch_cts", 0),
              **time_v(work / "time.txt")}
+        s["largest_layer_input_mib"] = max(r["upload_mib"] for r in rows) if rows else 0.0
+        s["checkpoint"] = export.get("checkpoint")
         if servers:
             s.update(server_encode_weights_s=per_image("server_encode_weights_s"),
                      server_multiply_s=per_image("server_multiply_s"), server_s=per_image("server_s"),
                      transfer_other_s=per_image("transfer_other_s"),
                      server_peak_rss_mib=max(r["peak_rss_bytes"] for r in servers) / MiB)
+        else:   # keep the columns, so tools written for run_benchmark's CSVs still find them
+            s.update(server_encode_weights_s=None, server_multiply_s=None, server_s=None,
+                     transfer_other_s=None, server_peak_rss_mib=None)
         s["he_matches_plaintext_int"] = check.get("features_exact")
         s["max_abs_feature_diff"] = check.get("max_abs_feature_diff")
         s["he_agrees_fp32"] = check.get("argmax_agrees_fp32")
@@ -247,12 +316,12 @@ def summarize_dir(out: Path, server_root: Path | None, quiet: bool = False) -> i
     (out / "summary.json").write_text(json.dumps({"settings": settings, "models": summary}, indent=2))
     if not quiet:
         print(f"\n{'model':<28} {'in cts':>7} {'enc+encr s':>10} {'wait s':>8} "
-              + (f"{'server s':>9} " if any("server_s" in r for r in summary) else "")
+              + (f"{'server s':>9} " if any(r.get("server_s") is not None for r in summary) else "")
               + f"{'e2e s':>8} {'up MiB':>8} {'peak MiB':>9} {'exact':>6}")
         for r in summary:
             print(f"{r['model']:<28} {r['input_cts_sent']:>7} {r['client_encode_encrypt_s']:>10.1f} "
                   f"{r['client_wait_s']:>8.1f} "
-                  + (f"{r.get('server_s', float('nan')):>9.1f} " if any("server_s" in x for x in summary) else "")
+                  + (f"{(r.get('server_s') if r.get('server_s') is not None else float('nan')):>9.1f} " if any(x.get("server_s") is not None for x in summary) else "")
                   + f"{r['end_to_end_s']:>8.1f} {r['upload_mib']:>8.0f} {r['client_peak_rss_mib']:>9.0f} "
                   f"{r['he_matches_plaintext_int']!s:>6}")
         print(f"\nwrote {out / 'summary.csv'} and {out / 'layers.csv'}")
@@ -265,8 +334,15 @@ def main(argv=None) -> int:
         p = argparse.ArgumentParser(prog="board_bench.py summarize")
         p.add_argument("run_dir")
         p.add_argument("--server-reports", help="he_server.py --report-dir for this run")
+        p.add_argument("--models-dir", action="append", default=[],
+                       help="folder holding the export (or bundle model) folders, for runs made "
+                            "before the run folder kept plan.json / export.json")
+        p.add_argument("--method", action="append", default=[], metavar="MODEL=METHOD",
+                       help="method label for the notebook's colors (default: guessed from the name)")
         a = p.parse_args(argv[1:])
-        return summarize_dir(Path(a.run_dir), Path(a.server_reports) if a.server_reports else None)
+        methods = dict(m.split("=", 1) for m in a.method)
+        return summarize_dir(Path(a.run_dir), Path(a.server_reports) if a.server_reports else None,
+                             dirs=a.models_dir, methods=methods)
     if argv and argv[0] == "run":
         argv = argv[1:]
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

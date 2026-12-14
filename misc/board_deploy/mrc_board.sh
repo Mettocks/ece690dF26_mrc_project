@@ -179,7 +179,7 @@ cmd_bundle() {
         local name; name="$(basename "$(cd "$a" && pwd)")"
         mkdir -p "$BUNDLE_DIR/models/$name"
         cp -a "$a/client" "$BUNDLE_DIR/models/$name/"
-        for f in images.npy labels.npy reference.npz; do
+        for f in images.npy labels.npy reference.npz export.json; do
             if [[ -f "$a/$f" ]]; then cp "$a/$f" "$BUNDLE_DIR/models/$name/"; fi
         done
         if [[ -f "$a/server.pt" ]]; then
