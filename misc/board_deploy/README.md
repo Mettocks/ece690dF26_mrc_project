@@ -66,7 +66,7 @@ This writes `out/mrc_board/`:
 
 ```text
 mrc_board/
-  install.sh  run_client.sh  smoke_test.sh   entry points (see below)
+  install.sh  run_client.sh  run_benchmark.sh  smoke_test.sh   entry points (see below)
   board.env                                  server address + board Python, editable on the board
   build-info.txt  repo-info.txt  MANIFEST.sha256
   native/lib/      libOPENFHE*.so, libgomp.so.1
@@ -119,7 +119,33 @@ Nothing here probes the server port on its own, on purpose: `bench_server` count
 
 `run_client.sh` passes `--reference` when the export has one, so it exits with status 1 if the decrypted features differ from the torch path. It writes the client's JSON report and the `/usr/bin/time -v` output (peak RSS) to `~/mrc_board/results/`. Set `MRC_MEMORY_MAX=1G` to run it under a systemd memory cap. To run `deploy.client` by hand: `source ~/mrc_board/activate.sh && cd ~/mrc_board/repo && python -m deploy.client ...`.
 
-Bring results back with `scp -r xilinx@192.168.3.1:mrc_board/results .`.
+Bring results back with `./mrc_board.sh fetch` (to `out/board-results/`).
+
+**7. Benchmark every model (the board's `run_benchmark`).**
+
+`he_server.py` serves every export on one port until you stop it, choosing the model each client asks for, so the board can run all of them back to back:
+
+```sh
+# zzgpu, repo root. A fresh --report-dir per benchmark run.
+python misc/board_deploy/he_server.py --exports-root <folder with the export dirs> \
+    --report-dir runs/board_server/$(date +%Y%m%d-%H%M%S)
+
+# board (tunnel up as in step 6)
+~/mrc_board/run_benchmark.sh                                   # every model, all exported images
+~/mrc_board/run_benchmark.sh vgg16_chanprun_heavy --images 1   # some models, fewer images
+```
+
+Each model runs in its own client process (so peak memory is per model), under `/usr/bin/time -v`, with `--reference` checking the features against torch. The output goes to `~/mrc_board/results/bench-<timestamp>/`: per-model `client.json`, `client.log` and `time.txt`, plus `summary.csv`, `summary.json` and `layers.csv`. The column names match `benchmark/run_benchmark.py` where the quantity is the same, such as `client_encode_encrypt_s`, `end_to_end_s`, `upload_mib`, `client_peak_rss_mib`, `he_matches_plaintext_int` and `he_top1`. `client_wait_s` is the part of each layer spent neither encrypting nor decrypting: sending, the server and receiving.
+
+To add the server's times (`server_encode_weights_s`, `server_multiply_s`, `server_s`, `transfer_other_s`), bring both sides to the build PC and summarize again:
+
+```sh
+./mrc_board.sh fetch
+scp -r zzgpu:<repo>/runs/board_server/<that run> out/server-reports
+python3 board/board_bench.py summarize out/board-results/bench-<timestamp> --server-reports out/server-reports
+```
+
+Server reports are matched to the board's images by model and order. That's why each run needs its own `--report-dir`. If the counts don't match, the server columns are left out for that model and a warning names it.
 
 ## Settings
 

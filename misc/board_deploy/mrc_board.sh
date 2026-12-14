@@ -7,6 +7,7 @@
 #   ./mrc_board.sh bundle [--export DIR]...   gather repo + native build + exported models into out/mrc_board
 #   ./mrc_board.sh selftest                   install and smoke-test the bundle in a clean arm64 container
 #   ./mrc_board.sh push [--no-install]        copy the bundle to the board and run its install.sh there
+#   ./mrc_board.sh fetch                      copy the board's results/ to out/board-results
 #   ./mrc_board.sh all [--export DIR]...      build + bundle + push
 #
 # Settings: config.env (defaults), config.local.env (yours), or environment variables.
@@ -194,7 +195,7 @@ MRC_SERVER_HOST="\${MRC_SERVER_HOST:-$SERVER_HOST}"
 MRC_SERVER_PORT="\${MRC_SERVER_PORT:-$SERVER_PORT}"
 MRC_PYTHON="\${MRC_PYTHON:-$BOARD_PYTHON}"
 EOF
-    for s in install.sh run_client.sh smoke_test.sh; do
+    for s in install.sh run_client.sh run_benchmark.sh smoke_test.sh; do
         printf '#!/usr/bin/env bash\nexec "$(dirname "$(readlink -f "$0")")/repo/misc/board_deploy/board/%s" "$@"\n' "$s" \
             > "$BUNDLE_DIR/$s"
         chmod +x "$BUNDLE_DIR/$s"
@@ -246,7 +247,20 @@ cmd_push() {
 }
 
 # ---------------------------------------------------------------------------------
-usage() { sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+cmd_fetch() {
+    local o dest="$OUT_DIR/board-results"; mapfile -t o < <(ssh_opts)
+    mkdir -p "$dest"
+    log "copying $BOARD:$BOARD_DIR/results/ to $dest"
+    if command -v rsync >/dev/null && board_ssh "command -v rsync" >/dev/null 2>&1; then
+        rsync -a --info=stats1 -e "ssh $(printf '%q ' "${o[@]}")" "$BOARD:$BOARD_DIR/results/" "$dest/"
+    else
+        board_ssh "tar -C '$BOARD_DIR/results' -czf - ." | tar -C "$dest" -xzf -
+    fi
+    ls "$dest"
+}
+
+# ---------------------------------------------------------------------------------
+usage() { sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 cmd="${1:-}"; [[ $# -gt 0 ]] && shift
 case "$cmd" in
@@ -255,6 +269,7 @@ case "$cmd" in
     bundle)   cmd_bundle "$@" ;;
     selftest) cmd_selftest "$@" ;;
     push)     cmd_push "$@" ;;
+    fetch)    cmd_fetch "$@" ;;
     all)      cmd_build; cmd_bundle "$@"; cmd_push ;;
     -h|--help|help|"") usage ;;
     *) usage; die "unknown command: $cmd" ;;
